@@ -13,13 +13,22 @@ The mode argument must be exactly 0 or 1. Mode 0 uses the original brightness.
 Mode 1 linearly stretches the image's minimum and maximum luminance to the
 full range; a uniform-luminance image is unchanged. Both modes map darker
 pixels to denser characters. Mode 1 previously inverted the mapping instead.
+Both modes use exact integer brightness quantization; a small number of
+mode-0 characters may differ from earlier versions at brightness boundaries.
 
 Example:
 ./ppm-ascii Ski.ppm art.txt 1
 
-The output file is overwritten if it already exists; use a different path
-from the input. Invalid input and I/O failures are reported with a nonzero
-exit status.
+Input and output must not refer to the same file. Output symlinks are
+rejected. Regular output files are replaced atomically, retaining their
+permission bits but not other metadata or hard links. Device and FIFO outputs
+are written directly and cannot be replaced atomically. Atomic replacement
+requires write access to the output directory. Invalid input and I/O failures
+are reported with a nonzero exit status.
+
+Conversion uses bounded memory and temporary disk storage proportional to
+the number of pixels, in addition to the output file. Building requires a
+POSIX system; the repository does not include a prebuilt executable.
 
 Run the tests with Python 3 and GCC:
 python3 -B -m unittest discover -s tests -v

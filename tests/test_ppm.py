@@ -3,6 +3,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -157,13 +158,17 @@ class PPMCLITests(unittest.TestCase):
                 self.assertIn(b"Invalid image size", result.stderr)
 
     @unittest.skipUnless(resource and hasattr(resource, "RLIMIT_AS"), "requires RLIMIT_AS")
-    def test_failed_image_allocation_reports_error(self):
+    def test_large_image_uses_bounded_memory(self):
         image = self.directory / "large.ppm"
-        image.write_bytes(b"P6\n100000000 1\n255\n")
+        width = height = 4096
+        with image.open("wb") as stream:
+            stream.write(f"P6\n{width} {height}\n255\n".encode())
+            for _ in range(height):
+                stream.write(b"\x00\x00\x00" * width)
 
         def limit_memory():
             _, hard = resource.getrlimit(resource.RLIMIT_AS)
-            limit = 64 * 1024 * 1024
+            limit = 32 * 1024 * 1024
             if hard != resource.RLIM_INFINITY:
                 limit = min(limit, hard)
             resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
@@ -171,11 +176,162 @@ class PPMCLITests(unittest.TestCase):
         result = subprocess.run(
             [str(self.executable), str(image), str(self.output), "0"],
             capture_output=True,
-            timeout=10,
+            timeout=120,
             preexec_fn=limit_memory,
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.stat().st_size, (width + 1) * height)
+        with self.output.open("rb") as stream:
+            self.assertEqual(stream.readline(), b"@" * width + b"\n")
+
+    def test_full_range_quantization_is_consistent_across_modes_and_depths(self):
+        image = self.directory / "boundaries.ppm"
+        for maximum, scale in ((255, 1), (65535, 257)):
+            with self.subTest(maximum=maximum):
+                width = 1 if maximum < 256 else 2
+                samples = [value * scale for value in (0, 51, 102, 204, 255)]
+                raster = b"".join(value.to_bytes(width, "big") * 3 for value in samples)
+                image.write_bytes(f"P6\n5 1\n{maximum}\n".encode() + raster)
+                for mode in ("0", "1"):
+                    result = self.run_ppm(image, self.output, mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.output.read_bytes(), b"@Xx-`\n")
+
+    def test_integer_quantization_matches_reference_for_color_samples(self):
+        image = self.directory / "colors.ppm"
+        colors = ((0, 0, 0), (500, 300, 100), (100, 800, 700), (1000, 1000, 1000))
+        raster = b"".join(value.to_bytes(2, "big") for pixel in colors for value in pixel)
+        image.write_bytes(b"P6\n4 1\n1000\n" + raster)
+        luminances = [299 * r + 587 * g + 114 * b for r, g, b in colors]
+        palette = b"`.-:|+x=X#@"
+        expected = bytes(palette[10 - 10 * value // 1000000] for value in luminances) + b"\n"
+        for mode in ("0", "1"):
+            result = self.run_ppm(image, self.output, mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), expected)
+
+    def test_input_aliases_and_output_symlinks_are_rejected(self):
+        image = self.directory / "pixel.ppm"
+        original = b"P6\n1 1\n255\n\x00\x00\x00"
+        image.write_bytes(original)
+        hardlink = self.directory / "hardlink"
+        os.link(image, hardlink)
+        symlink = self.directory / "symlink"
+        symlink.symlink_to(image)
+        for output in (image, hardlink, symlink):
+            with self.subTest(output=output):
+                result = self.run_ppm(image, output, "0")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertEqual(image.read_bytes(), original)
+        self.assertTrue(symlink.is_symlink())
+
+    def test_symlink_to_unrelated_output_is_rejected(self):
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")
+        target = self.directory / "target"
+        target.write_bytes(b"untouched")
+        self.output.symlink_to(target)
+        result = self.run_ppm(image, self.output, "0")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"Unable to allocate memory", result.stderr)
+        self.assertIn(b"symbolic link", result.stderr)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_nonseekable_input_still_converts(self):
+        image = self.directory / "image.fifo"
+        os.mkfifo(image)
+        process = subprocess.Popen(
+            [str(self.executable), str(image), str(self.output), "1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        def write_image():
+            with image.open("wb") as stream:
+                stream.write(b"P6\n2 1\n255\n\x40\x40\x40\x80\x80\x80")
+
+        writer = threading.Thread(target=write_image, daemon=True)
+        writer.start()
+        try:
+            _, stderr = process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        writer.join(timeout=1)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(self.output.read_bytes(), b"@`\n")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_closed_fifo_output_reports_write_failure(self):
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n512 512\n255\n" + b"\x00\x00\x00" * (512 * 512))
+        fifo = self.directory / "output.fifo"
+        os.mkfifo(fifo)
+        process = subprocess.Popen(
+            [str(self.executable), str(image), str(fifo), "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        def read_and_close():
+            with fifo.open("rb") as stream:
+                stream.read(1)
+
+        reader = threading.Thread(target=read_and_close, daemon=True)
+        reader.start()
+        try:
+            _, stderr = process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        reader.join(timeout=1)
+        self.assertFalse(reader.is_alive())
+        self.assertGreater(process.returncode, 0)
+        self.assertTrue(b"Error writing output" in stderr or
+                        b"Error closing output" in stderr, stderr)
+
+    def test_existing_output_is_replaced_and_permissions_preserved(self):
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")
+        self.output.write_bytes(b"old")
+        self.output.chmod(0o640)
+        result = self.run_ppm(image, self.output, "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@\n")
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires GNU linker wrapping")
+    def test_failed_atomic_output_preserves_existing_output(self):
+        executable = self.directory / "ppm-with-rename-error"
+        subprocess.run(
+            [
+                "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-o", str(executable), str(ROOT / "ppm.c"),
+                str(ROOT / "tests" / "inject_output_error.c"),
+                "-Wl,--wrap=rename", "-Wl,--wrap=fputc",
+            ],
+            check=True,
+        )
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n3 1\n255\n" + b"\x00\x00\x00" * 3)
+        for failure, message in (("rename", b"Unable to replace output"),
+                                 ("write", b"Error writing output")):
+            with self.subTest(failure=failure):
+                self.output.write_bytes(b"keep existing output")
+                env = os.environ.copy()
+                env["PPM_TEST_FAIL"] = failure
+                result = subprocess.run(
+                    [str(executable), str(image), str(self.output), "0"],
+                    capture_output=True,
+                    timeout=10,
+                    env=env,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"keep existing output")
+                self.assertEqual(list(self.directory.glob(".ppm-tmp-*")), [])
 
     def test_unterminated_header_reports_error(self):
         image = self.directory / "unterminated.ppm"
