@@ -98,6 +98,25 @@ class FormatTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.output.read_bytes(), expected)
 
+    def test_png_16bit_precision_matches_ppm(self):
+        samples = [(100, 40000, 65535, 32768), (32512, 32512, 32512, 65535),
+                   (65535, 0, 17000, 0)]
+        rows = [[b"".join(struct.pack(">H", value) for value in pixel)
+                 for pixel in samples]]
+        image = png(3, 1, 16, 6, rows)
+        composite = [[(value * pixel[3] + 65535 * (65535 - pixel[3]) + 32767) // 65535
+                      for value in pixel[:3]] for pixel in samples]
+        ppm = b"P6\n3 1\n65535\n" + b"".join(
+            struct.pack(">H", value) for pixel in composite for value in pixel)
+        for mode in ("0", "1"):
+            self.image.write_bytes(ppm)
+            self.assertEqual(self.convert(mode).returncode, 0)
+            expected = self.output.read_bytes()
+            self.image.write_bytes(image)
+            result = self.convert(mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), expected)
+
     def test_jpeg_baseline_progressive_and_cmyk(self):
         for kind in ("gray", "rgb", "cmyk"):
             for progressive in (False, True):
@@ -129,6 +148,19 @@ class FormatTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             fifo.unlink()
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_first_image_only(self):
+        self.make_jpeg()
+        jpeg = self.image.read_bytes()
+        for data in (png(1, 1, 8, 0, [[b"\0"]]), jpeg):
+            self.image.write_bytes(data)
+            result = self.convert()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = self.output.read_bytes()
+            self.image.write_bytes(data + b"not a second image")
+            result = self.convert()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), expected)
 
     def test_corrupt_and_truncated_preserve_output(self):
         valid_png = png(1, 1, 8, 0, [[b"\0"]])
