@@ -130,6 +130,102 @@ class PPMCLITests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"Unable to open", result.stderr)
 
+    def test_header_comments_and_whitespace(self):
+        image = self.directory / "comments.ppm"
+        image.write_bytes(
+            b"P6# after magic\r"
+            b"  # before width\n2# after width\n"
+            b"1# after height\r255# after maxval\n"
+            + bytes([0, 0, 0, 255, 255, 255])
+        )
+        result = self.run_ppm(image, self.output, "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@`\n")
+
+    def test_raster_separator_and_first_byte_are_preserved(self):
+        image = self.directory / "first-byte.ppm"
+        for separator in (b" ", b"\t", b"\n", b"\r", b"\v", b"\f"):
+            for first_byte in (0, 9, 10, 13, 32, 35, 255):
+                with self.subTest(separator=separator, first_byte=first_byte):
+                    image.write_bytes(
+                        b"P6 1 1 255" + separator + bytes([first_byte, 0, 0])
+                    )
+                    result = self.run_ppm(image, self.output, "0")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    characters = b"`.-:|+x=X#@"
+                    index = 10 - int(0.299 * first_byte / 25.5)
+                    self.assertEqual(self.output.read_bytes(), characters[index:index + 1] + b"\n")
+
+    def test_supported_maximum_values_and_big_endian_samples(self):
+        image = self.directory / "depth.ppm"
+        for maximum in (1, 255, 256, 65535):
+            with self.subTest(maximum=maximum):
+                width = 1 if maximum < 256 else 2
+                samples = (0, 0, 0, maximum, 0, 0, 0, maximum, 0,
+                           0, 0, maximum, maximum, maximum, maximum)
+                raster = b"".join(value.to_bytes(width, "big") for value in samples)
+                image.write_bytes(f"P6\n5 1\n{maximum}\n".encode() + raster)
+                result = self.run_ppm(image, self.output, "0")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"@X+#`\n")
+
+    def test_equivalent_midtones_across_sample_depths(self):
+        image = self.directory / "midtones.ppm"
+        for maximum, sample in ((2, 1), (256, 128), (65534, 32767)):
+            with self.subTest(maximum=maximum):
+                width = 1 if maximum < 256 else 2
+                raster = sample.to_bytes(width, "big") * 3
+                image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + raster)
+                result = self.run_ppm(image, self.output, "0")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"+\n")
+
+    def test_16_bit_mixed_color_uses_big_endian_sample_values(self):
+        image = self.directory / "color-16.ppm"
+        image.write_bytes(b"P6\n1 1\n65535\n\x12\x34\xab\xcd\xfe\xdc")
+        result = self.run_ppm(image, self.output, "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        red, green, blue = (0x1234, 0xABCD, 0xFEDC)
+        brightness = (0.299 * red + 0.587 * green + 0.114 * blue) * 10 / 65535
+        characters = b"`.-:|+x=X#@"
+        index = 10 - int(brightness)
+        self.assertEqual(self.output.read_bytes(), characters[index:index + 1] + b"\n")
+
+    def test_invalid_headers_report_error(self):
+        image = self.directory / "invalid-header.ppm"
+        headers = (
+            b"P3\n1 1\n255\n",
+            b"P6x 1 1 255\n",
+            b"P6\n1x 1\n255\n",
+            b"P6\n1 1\n0\n",
+            b"P6\n1 1\n65536\n",
+            b"P6\n1 1\n255x",
+            b"P6\n1 1\n255# unterminated",
+        )
+        for header in headers:
+            with self.subTest(header=header):
+                image.write_bytes(header)
+                result = self.run_ppm(image, self.output, "0")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+
+    def test_out_of_range_samples_report_error(self):
+        image = self.directory / "invalid-sample.ppm"
+        for maximum, raster in ((100, bytes([101, 0, 0])),
+                                (256, b"\x01\x01\x00\x00\x00\x00")):
+            with self.subTest(maximum=maximum):
+                image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + raster)
+                result = self.run_ppm(image, self.output, "0")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"Invalid pixel value", result.stderr)
+
+    def test_truncated_16_bit_raster_reports_error(self):
+        image = self.directory / "truncated-16.ppm"
+        image.write_bytes(b"P6\n1 1\n256\n\x01\x00\x00")
+        result = self.run_ppm(image, self.output, "0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Error loading image", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

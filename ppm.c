@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 typedef struct {
-     unsigned char red,green,blue;
+     uint16_t red, green, blue;
 } PPMPixel;
 
 typedef struct {
@@ -15,6 +15,7 @@ typedef struct {
 
 typedef struct {
      size_t x, y;
+     size_t maxValue;
      PPMPixel* data;
 } PPMImage;
 
@@ -30,62 +31,110 @@ double minBrightness = 255.0;
 
 bool contrast;
 
-#define RGB_COMPONENT_COLOR 255
+typedef enum {
+    READ_OK,
+    READ_INVALID,
+    READ_TRUNCATED
+} ReadResult;
 
-bool readDimension(FILE *fp, size_t *value)
+ReadResult readHeaderNumber(FILE *fp, size_t *value)
 {
     int c;
     size_t result = 0;
 
-    do {
+    for (;;) {
         c = getc(fp);
-    } while (c != EOF && isspace((unsigned char)c));
+        if (c == '#') {
+            do {
+                c = getc(fp);
+            } while (c != EOF && c != '\n' && c != '\r');
+            if (c == EOF)
+                return READ_TRUNCATED;
+        } else if (c == EOF) {
+            return READ_TRUNCATED;
+        } else if (!isspace((unsigned char)c)) {
+            break;
+        }
+    }
 
-    if (c == EOF || !isdigit((unsigned char)c))
-        return false;
+    if (!isdigit((unsigned char)c))
+        return READ_INVALID;
 
     do {
         size_t digit = (size_t)(c - '0');
         if (result > (SIZE_MAX - digit) / 10)
-            return false;
+            return READ_INVALID;
         result = result * 10 + digit;
         c = getc(fp);
     } while (c != EOF && isdigit((unsigned char)c));
 
-    if (c != EOF)
-        ungetc(c, fp);
-    if (result == 0)
-        return false;
+    if (c == EOF)
+        return READ_TRUNCATED;
+    if (!isspace((unsigned char)c) && c != '#')
+        return READ_INVALID;
+    ungetc(c, fp);
 
     *value = result;
-    return true;
+    return READ_OK;
+}
+
+bool readRasterSeparator(FILE *fp)
+{
+    int c = getc(fp);
+
+    if (c == '#') {
+        do {
+            c = getc(fp);
+        } while (c != EOF && c != '\n' && c != '\r');
+    }
+    return c != EOF && isspace((unsigned char)c);
+}
+
+ReadResult readSample(FILE *fp, size_t maxValue, uint16_t *value)
+{
+    int first = getc(fp);
+    if (first == EOF)
+        return READ_TRUNCATED;
+
+    unsigned int sample = (unsigned int)first;
+    if (maxValue >= 256) {
+        int second = getc(fp);
+        if (second == EOF)
+            return READ_TRUNCATED;
+        sample = (sample << 8) | (unsigned int)second;
+    }
+    if (sample > maxValue)
+        return READ_INVALID;
+
+    *value = (uint16_t)sample;
+    return READ_OK;
 }
 
 PPMImage* readPPM(const char *filename)
 {
-    char buff[16];
     PPMImage *img = NULL;
     FILE *fp;
-    int c, rgb_comp_color;
+    int c;
+    ReadResult result;
     
     //open PPM file for reading
     fp = fopen(filename, "rb");
     if (!fp) {
         fprintf(stderr, "Unable to open file '%s'\n", filename);
-        exit(1);
+        return NULL;
     }
 
     //read image format
-    if (!fgets(buff, sizeof(buff), fp)) {
-        fprintf(stderr, "Unable to read image header from '%s'\n", filename);
-        goto fail;
-    }
-
-    //check the image format
-    if (buff[0] != 'P' || buff[1] != '6') {
+    if (getc(fp) != 'P' || getc(fp) != '6') {
          fprintf(stderr, "Invalid image format (must be 'P6')\n");
          goto fail;
     }
+    c = getc(fp);
+    if (c == EOF || (!isspace((unsigned char)c) && c != '#')) {
+        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        goto fail;
+    }
+    ungetc(c, fp);
 
     //alloc memory for image
     img = (PPMImage *)calloc(1, sizeof(PPMImage));
@@ -94,47 +143,32 @@ PPMImage* readPPM(const char *filename)
          goto fail;
     }
 
-    //check for comments
-    c = getc(fp);
-    while (c == '#') {
-        do {
-            c = getc(fp);
-        } while (c != '\n' && c != EOF);
-        if (c == EOF) {
-            fprintf(stderr, "Invalid image header in '%s'\n", filename);
-            goto fail;
-        }
-        c = getc(fp);
-    }
-
-    if (c != EOF)
-        ungetc(c, fp);
     //read image size information
-    if (!readDimension(fp, &img->x) || !readDimension(fp, &img->y) ||
+    result = readHeaderNumber(fp, &img->x);
+    if (result == READ_OK)
+        result = readHeaderNumber(fp, &img->y);
+    if (result == READ_TRUNCATED) {
+        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        goto fail;
+    }
+    if (result != READ_OK || img->x == 0 || img->y == 0 ||
         img->x > SIZE_MAX / img->y ||
         img->x * img->y > SIZE_MAX / sizeof(PPMPixel) ||
-        img->x * img->y > SIZE_MAX / sizeof(TXTPixel) ||
-        img->x > SIZE_MAX / 3) {
+        img->x * img->y > SIZE_MAX / sizeof(TXTPixel)) {
         fprintf(stderr, "Invalid image size (error loading '%s')\n", filename);
         goto fail;
     }
 
-    //read rgb component
-    if (fscanf(fp, "%d", &rgb_comp_color) != 1) {
+    result = readHeaderNumber(fp, &img->maxValue);
+    if (result == READ_TRUNCATED) {
+        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        goto fail;
+    }
+    if (result != READ_OK || img->maxValue == 0 || img->maxValue > 65535) {
         fprintf(stderr, "Invalid rgb component (error loading '%s')\n", filename);
         goto fail;
     }
-
-    //check rgb component depth
-    if (rgb_comp_color!= RGB_COMPONENT_COLOR) {
-        fprintf(stderr, "'%s' does not have 8-bits components\n", filename);
-        goto fail;
-    }
-
-    do {
-        c = fgetc(fp);
-    } while (c != '\n' && c != EOF);
-    if (c == EOF) {
+    if (!readRasterSeparator(fp)) {
         fprintf(stderr, "Invalid image header in '%s'\n", filename);
         goto fail;
     }
@@ -146,10 +180,20 @@ PPMImage* readPPM(const char *filename)
         goto fail;
     }
 
-    //read pixel data from file
-    if (fread(img->data, 3 * img->x, img->y, fp) != img->y) {
-        fprintf(stderr, "Error loading image '%s'\n", filename);
-        goto fail;
+    for (size_t i = 0; i < img->x * img->y; ++i) {
+        uint16_t *samples[] = {
+            &img->data[i].red, &img->data[i].green, &img->data[i].blue
+        };
+        for (size_t channel = 0; channel < 3; ++channel) {
+            result = readSample(fp, img->maxValue, samples[channel]);
+            if (result != READ_OK) {
+                if (result == READ_INVALID)
+                    fprintf(stderr, "Invalid pixel value in '%s'\n", filename);
+                else
+                    fprintf(stderr, "Error loading image '%s'\n", filename);
+                goto fail;
+            }
+        }
     }
 
     fclose(fp);
@@ -185,10 +229,20 @@ bool writeTXT(const char* filename, TXTImage* img)
     return true;
 }
 
-TXTPixel convertPPMPixelToTXTPixel(PPMPixel ppmpix)
+TXTPixel convertPPMPixelToTXTPixel(PPMPixel ppmpix, size_t maxValue)
 {
-    double brightness = 0.299*ppmpix.red + 0.587*ppmpix.green + 0.114*ppmpix.blue;
+    double red = ppmpix.red;
+    double green = ppmpix.green;
+    double blue = ppmpix.blue;
+    if (maxValue != 255) {
+        red = red * 255.0 / maxValue;
+        green = green * 255.0 / maxValue;
+        blue = blue * 255.0 / maxValue;
+    }
+    double brightness = 0.299*red + 0.587*green + 0.114*blue;
     brightness /= 25.5;
+    if (brightness > 10.0)
+        brightness = 10.0;
 
     int idx;
     if (contrast)
@@ -221,7 +275,7 @@ TXTImage* convertPPMImageToTXTImage(PPMImage* img)
         return NULL;
     }
     for (size_t i = 0; i < img->x * img->y; ++i) {
-        txt->data[i] = convertPPMPixelToTXTPixel(img->data[i]);
+        txt->data[i] = convertPPMPixelToTXTPixel(img->data[i], img->maxValue);
     }
     return txt;
 }
