@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,6 +11,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <jpeglib.h>
+#include <png.h>
 
 static const char characters[] = "`.-:|+x=X#@";
 
@@ -102,25 +105,49 @@ static void reportImageReadError(FILE *fp, const char *filename, const char *mes
         fprintf(stderr, "%s '%s'\n", message, filename);
 }
 
-static bool readImage(const char *filename, Image *img)
+static bool startImage(Image *img)
 {
-    FILE *fp = fopen(filename, "rb");
-    ReadResult result;
-    int c;
-    bool success = false;
-    if (!fp) {
-        fprintf(stderr, "Unable to open file '%s'\n", filename);
+    if (!img->width || !img->height || img->width > SIZE_MAX / img->height ||
+        img->width * img->height > SIZE_MAX / sizeof(uint32_t)) {
+        fprintf(stderr, "Invalid image size\n");
         return false;
     }
+    img->luminance = tmpfile();
+    if (!img->luminance) {
+        fprintf(stderr, "Unable to create temporary image data: %s\n", strerror(errno));
+        return false;
+    }
+    img->minLuminance = UINT32_MAX;
+    img->maxLuminance = 0;
+    return true;
+}
 
+static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
+{
+    uint32_t luminance = 299u * r + 587u * g + 114u * b;
+    if (luminance < img->minLuminance)
+        img->minLuminance = luminance;
+    if (luminance > img->maxLuminance)
+        img->maxLuminance = luminance;
+    if (fwrite(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
+        fprintf(stderr, "Error writing temporary image data\n");
+        return false;
+    }
+    return true;
+}
+
+static bool readPPM(FILE *fp, const char *filename, Image *img)
+{
+    ReadResult result;
+    int c;
     if (getc(fp) != 'P' || getc(fp) != '6') {
         reportImageReadError(fp, filename, "Invalid image format (must be 'P6') in");
-        goto done;
+        return false;
     }
     c = getc(fp);
     if (c == EOF || (!isspace((unsigned char)c) && c != '#')) {
         reportImageReadError(fp, filename, "Invalid image header in");
-        goto done;
+        return false;
     }
     ungetc(c, fp);
     result = readHeaderNumber(fp, &img->width);
@@ -128,35 +155,30 @@ static bool readImage(const char *filename, Image *img)
         result = readHeaderNumber(fp, &img->height);
     if (result == READ_TRUNCATED) {
         reportImageReadError(fp, filename, "Invalid image header in");
-        goto done;
+        return false;
     }
     if (result != READ_OK || img->width == 0 || img->height == 0 ||
         img->width > SIZE_MAX / img->height ||
         img->width * img->height > SIZE_MAX / sizeof(uint32_t)) {
         reportImageReadError(fp, filename, "Invalid image size in");
-        goto done;
+        return false;
     }
     result = readHeaderNumber(fp, &img->maxValue);
     if (result == READ_TRUNCATED) {
         reportImageReadError(fp, filename, "Invalid image header in");
-        goto done;
+        return false;
     }
     if (result != READ_OK || img->maxValue == 0 || img->maxValue > 65535) {
         reportImageReadError(fp, filename, "Invalid rgb component in");
-        goto done;
+        return false;
     }
     if (!readRasterSeparator(fp)) {
         reportImageReadError(fp, filename, "Invalid image header in");
-        goto done;
+        return false;
     }
 
-    img->luminance = tmpfile();
-    if (!img->luminance) {
-        fprintf(stderr, "Unable to create temporary image data: %s\n", strerror(errno));
-        goto done;
-    }
-    img->minLuminance = UINT32_MAX;
-    img->maxLuminance = 0;
+    if (!startImage(img))
+        return false;
     for (size_t i = 0; i < img->width * img->height; ++i) {
         uint16_t samples[3];
         for (size_t channel = 0; channel < 3; ++channel) {
@@ -164,21 +186,45 @@ static bool readImage(const char *filename, Image *img)
             if (result != READ_OK) {
                 reportImageReadError(fp, filename, result == READ_INVALID ?
                                      "Invalid pixel value in" : "Error loading image");
-                goto done;
+                return false;
             }
         }
-        uint32_t luminance = 299u * (uint32_t)samples[0] +
-                             587u * (uint32_t)samples[1] +
-                             114u * (uint32_t)samples[2];
-        if (luminance < img->minLuminance)
-            img->minLuminance = luminance;
-        if (luminance > img->maxLuminance)
-            img->maxLuminance = luminance;
-        if (fwrite(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
-            fprintf(stderr, "Error writing temporary image data\n");
-            goto done;
+        if (!stagePixel(img, samples[0], samples[1], samples[2]))
+            return false;
+    }
+    return true;
+}
+
+typedef bool (*Decoder)(FILE *, const char *, Image *);
+
+static bool readPNG(FILE *fp, const char *filename, Image *img);
+static bool readJPEG(FILE *fp, const char *filename, Image *img);
+
+static bool readImage(const char *filename, Image *img)
+{
+    static const struct { int first; Decoder decode; } decoders[] = {
+        { 'P', readPPM }, { 0x89, readPNG }, { 0xff, readJPEG }
+    };
+    FILE *fp = fopen(filename, "rb");
+    bool success = false;
+    if (!fp) {
+        fprintf(stderr, "Unable to open file '%s'\n", filename);
+        return false;
+    }
+    int first = getc(fp);
+    if (first != EOF && ungetc(first, fp) != EOF) {
+        for (size_t i = 0; i < sizeof(decoders) / sizeof(decoders[0]); ++i) {
+            if (first == decoders[i].first) {
+                success = decoders[i].decode(fp, filename, img);
+                goto decoded;
+            }
         }
     }
+    reportImageReadError(fp, filename, "Invalid image format in");
+decoded:
+    if (!success)
+        goto done;
+    success = false;
     if (fstat(fileno(fp), &img->inputStat) != 0) {
         fprintf(stderr, "Unable to inspect input file '%s': %s\n", filename, strerror(errno));
         goto done;
@@ -194,6 +240,212 @@ done:
         fprintf(stderr, "Error closing input file '%s'\n", filename);
         success = false;
     }
+    return success;
+}
+
+typedef struct {
+    png_structp png;
+    png_infop info;
+    FILE *raster;
+    unsigned char *row;
+} PNGState;
+
+static void pngFailure(png_structp png, png_const_charp message)
+{
+    fprintf(stderr, "PNG decode error: %s\n", message);
+    png_longjmp(png, 1);
+}
+
+static bool readPNG(FILE *fp, const char *filename, Image *img)
+{
+    (void)filename;
+    PNGState *state = calloc(1, sizeof(*state));
+    volatile bool success = false;
+    if (!state) {
+        fprintf(stderr, "Unable to allocate memory for PNG decoder\n");
+        return false;
+    }
+    state->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, pngFailure, pngFailure);
+    if (!state->png)
+        goto cleanup;
+    if (setjmp(png_jmpbuf(state->png)))
+        goto cleanup;
+    state->info = png_create_info_struct(state->png);
+    if (!state->info)
+        png_error(state->png, "Unable to allocate PNG metadata");
+    png_init_io(state->png, fp);
+    png_read_info(state->png, state->info);
+    img->width = png_get_image_width(state->png, state->info);
+    img->height = png_get_image_height(state->png, state->info);
+    int depth = png_get_bit_depth(state->png, state->info);
+    int color = png_get_color_type(state->png, state->info);
+    img->maxValue = depth == 16 ? 65535 : 255;
+    if (color == PNG_COLOR_TYPE_PALETTE)
+        png_set_palette_to_rgb(state->png);
+    if (color == PNG_COLOR_TYPE_GRAY && depth < 8)
+        png_set_expand_gray_1_2_4_to_8(state->png);
+    if (png_get_valid(state->png, state->info, PNG_INFO_tRNS))
+        png_set_tRNS_to_alpha(state->png);
+    if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(state->png);
+    if (!(color & PNG_COLOR_MASK_ALPHA) &&
+        !png_get_valid(state->png, state->info, PNG_INFO_tRNS))
+        png_set_add_alpha(state->png, (png_uint_32)img->maxValue, PNG_FILLER_AFTER);
+    int passes = png_set_interlace_handling(state->png);
+    png_read_update_info(state->png, state->info);
+    size_t rowbytes = png_get_rowbytes(state->png, state->info);
+    size_t pixelbytes = depth == 16 ? 8 : 4;
+    if (!rowbytes || img->width > SIZE_MAX / pixelbytes ||
+        rowbytes != img->width * pixelbytes || img->height > INT64_MAX / rowbytes) {
+        fprintf(stderr, "Invalid PNG image size\n");
+        goto cleanup;
+    }
+    if (!startImage(img))
+        goto cleanup;
+    state->row = calloc(1, rowbytes);
+    if (!state->row) {
+        fprintf(stderr, "Unable to allocate memory for PNG row\n");
+        goto cleanup;
+    }
+    if (passes > 1 && !(state->raster = tmpfile())) {
+        fprintf(stderr, "Unable to create temporary PNG raster: %s\n", strerror(errno));
+        goto cleanup;
+    }
+    for (int pass = 0; pass < passes; ++pass) {
+        for (size_t y = 0; y < img->height; ++y) {
+            if (passes > 1 && pass > 0) {
+                if (fseeko(state->raster, (off_t)(y * rowbytes), SEEK_SET) ||
+                    fread(state->row, 1, rowbytes, state->raster) != rowbytes) {
+                    fprintf(stderr, "Error reading temporary PNG raster\n");
+                    goto cleanup;
+                }
+            }
+            png_read_row(state->png, state->row, NULL);
+            if (pass + 1 < passes) {
+                if (fseeko(state->raster, (off_t)(y * rowbytes), SEEK_SET) ||
+                    fwrite(state->row, 1, rowbytes, state->raster) != rowbytes) {
+                    fprintf(stderr, "Error writing temporary PNG raster\n");
+                    goto cleanup;
+                }
+            } else {
+                for (size_t x = 0; x < img->width; ++x) {
+                    uint32_t samples[4];
+                    for (size_t c = 0; c < 4; ++c) {
+                        size_t offset = x * pixelbytes + c * (pixelbytes / 4);
+                        samples[c] = pixelbytes == 8 ?
+                            ((uint32_t)state->row[offset] << 8) | state->row[offset + 1] :
+                            state->row[offset];
+                    }
+                    for (size_t c = 0; c < 3; ++c)
+                        samples[c] = (samples[c] * samples[3] +
+                                      (uint32_t)img->maxValue * ((uint32_t)img->maxValue - samples[3]) +
+                                      (uint32_t)img->maxValue / 2) / (uint32_t)img->maxValue;
+                    if (!stagePixel(img, samples[0], samples[1], samples[2]))
+                        goto cleanup;
+                }
+            }
+        }
+    }
+    png_read_end(state->png, state->info);
+    success = true;
+cleanup:
+    if (!state->png)
+        fprintf(stderr, "Unable to allocate PNG decoder\n");
+    if (state->raster && fclose(state->raster) != 0) {
+        fprintf(stderr, "Error closing temporary PNG raster\n");
+        success = false;
+    }
+    free(state->row);
+    if (state->png)
+        png_destroy_read_struct(&state->png, &state->info, NULL);
+    free(state);
+    return success;
+}
+
+typedef struct {
+    struct jpeg_error_mgr base;
+    jmp_buf jump;
+} JPEGError;
+
+typedef struct {
+    struct jpeg_decompress_struct jpeg;
+    JPEGError error;
+    bool created;
+} JPEGState;
+
+static void jpegFailure(j_common_ptr jpeg)
+{
+    JPEGError *error = (JPEGError *)jpeg->err;
+    (*jpeg->err->output_message)(jpeg);
+    longjmp(error->jump, 1);
+}
+
+static void jpegMessage(j_common_ptr jpeg, int level)
+{
+    if (level < 0)
+        jpegFailure(jpeg);
+}
+
+static bool readJPEG(FILE *fp, const char *filename, Image *img)
+{
+    (void)filename;
+    JPEGState *state = calloc(1, sizeof(*state));
+    volatile bool success = false;
+    if (!state) {
+        fprintf(stderr, "Unable to allocate memory for JPEG decoder\n");
+        return false;
+    }
+    state->jpeg.err = jpeg_std_error(&state->error.base);
+    state->error.base.error_exit = jpegFailure;
+    state->error.base.emit_message = jpegMessage;
+    if (setjmp(state->error.jump))
+        goto cleanup;
+    jpeg_create_decompress(&state->jpeg);
+    state->created = true;
+    jpeg_stdio_src(&state->jpeg, fp);
+    jpeg_read_header(&state->jpeg, TRUE);
+    bool cmyk = state->jpeg.jpeg_color_space == JCS_CMYK ||
+                state->jpeg.jpeg_color_space == JCS_YCCK;
+    state->jpeg.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
+    img->width = state->jpeg.image_width;
+    img->height = state->jpeg.image_height;
+    img->maxValue = 255;
+    if (!startImage(img))
+        goto cleanup;
+    jpeg_start_decompress(&state->jpeg);
+    size_t components = cmyk ? 4 : 3;
+    if (img->width > SIZE_MAX / components || img->width * components > UINT32_MAX) {
+        fprintf(stderr, "Invalid JPEG row size\n");
+        goto cleanup;
+    }
+    JSAMPARRAY row = (*state->jpeg.mem->alloc_sarray)
+        ((j_common_ptr)&state->jpeg, JPOOL_IMAGE, (JDIMENSION)(img->width * components), 1);
+    while (state->jpeg.output_scanline < state->jpeg.output_height) {
+        if (jpeg_read_scanlines(&state->jpeg, row, 1) != 1) {
+            fprintf(stderr, "Error reading JPEG scanline\n");
+            goto cleanup;
+        }
+        for (size_t x = 0; x < img->width; ++x) {
+            unsigned char *p = row[0] + x * components;
+            uint32_t rgb[3];
+            for (size_t c = 0; c < 3; ++c) {
+                if (!cmyk)
+                    rgb[c] = p[c];
+                else if (state->jpeg.saw_Adobe_marker)
+                    rgb[c] = ((uint32_t)p[c] * p[3] + 127) / 255;
+                else
+                    rgb[c] = ((uint32_t)(255 - p[c]) * (255 - p[3]) + 127) / 255;
+            }
+            if (!stagePixel(img, rgb[0], rgb[1], rgb[2]))
+                goto cleanup;
+        }
+    }
+    jpeg_finish_decompress(&state->jpeg);
+    success = true;
+cleanup:
+    if (state->created)
+        jpeg_destroy_decompress(&state->jpeg);
+    free(state);
     return success;
 }
 
@@ -352,7 +604,7 @@ cleanup:
 int main(int argc, char *argv[])
 {
     if (argc != 4) {
-        fprintf(stderr, "Usage: %s <input_ppm_file> <output_txt_file> <0/1>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1>\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
