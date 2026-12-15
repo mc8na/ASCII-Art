@@ -1,12 +1,28 @@
-This program converts a .ppm file into an ASCII Art .txt file.
+This program converts a binary P6 PPM image into an ASCII art text file.
+It reads the first image in the input and supports maximum sample values from
+1 to 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
+images are not supported. The output contains one character per pixel.
 
-Compile:
-gcc -g -o ppm ppm.c
+Build with GCC:
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c
 
 Run:
-./ppm <input_ppm_file> <output_txt_file> <0/1>
+./ppm-ascii <input_ppm_file> <output_txt_file> <0/1>
 
-Use 0 for the original brightness or 1 to stretch the image's luminance
-range for greater contrast. Uniform-brightness images are unchanged. Both
-modes map darker pixels to denser characters; mode 1 no longer inverts them.
-The mode argument must be exactly 0 or 1.
+The mode argument must be exactly 0 or 1. Mode 0 uses the original brightness.
+Mode 1 linearly stretches the image's minimum and maximum luminance to the
+full range; a uniform-luminance image is unchanged. Both modes map darker
+pixels to denser characters. Mode 1 previously inverted the mapping instead.
+
+Example:
+./ppm-ascii Ski.ppm art.txt 1
+
+The output file is overwritten if it already exists; use a different path
+from the input. Invalid input and I/O failures are reported with a nonzero
+exit status.
+
+Run the tests with Python 3 and GCC:
+python3 -B -m unittest discover -s tests -v
+
+Some error-path tests require Linux, /dev/full, or RLIMIT_AS and are skipped
+when their requirements are unavailable.
