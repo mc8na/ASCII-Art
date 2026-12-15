@@ -1,13 +1,15 @@
-This program converts a binary P6 PPM image into an ASCII art text file.
-It reads the first image in the input and supports maximum sample values from
-1 to 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
-images are not supported. The output contains one character per pixel.
+This program converts P6 PPM, PNG, and JPEG images into ASCII art text.
+It detects the format from the input contents, reads the first image, and
+outputs one character per pixel. P6 supports maximum sample values from 1 to
+65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
+images are not supported.
 
-Build with GCC:
-gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c
+Build on a POSIX system with GCC and the libpng and libjpeg development
+packages (for example, libpng-dev and libjpeg-dev on Debian/Ubuntu):
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg
 
 Run:
-./ppm-ascii <input_ppm_file> <output_txt_file> <0/1>
+./ppm-ascii <input_image_file> <output_txt_file> <0/1>
 
 The mode argument must be exactly 0 or 1. Mode 0 uses the original brightness.
 Mode 1 linearly stretches the image's minimum and maximum luminance to the
@@ -18,6 +20,17 @@ mode-0 characters may differ from earlier versions at brightness boundaries.
 
 Example:
 ./ppm-ascii Ski.ppm art.txt 1
+./ppm-ascii photo.jpg art.txt 0
+
+PNG supports grayscale, palette and RGB, with or without transparency,
+8/16-bit samples and interlacing (including low-bit-depth grayscale and
+palette). Alpha is composited over white per channel using
+(sample * alpha + max * (max - alpha) + max / 2) / max, rounded to the
+nearest integer. Only the PNG default image is rendered; animation is ignored.
+JPEG supports grayscale, color, progressive, and CMYK/YCCK where libjpeg
+supports them. Lossy JPEG encoding may change pixel values.
+EXIF orientation and embedded color profiles are ignored: pixels are rendered
+in stored orientation and sample space, without gamma correction.
 
 Input and output must not refer to the same file. Output symlinks are
 rejected. Regular output files are replaced atomically, retaining their
@@ -26,9 +39,18 @@ are written directly and cannot be replaced atomically. Atomic replacement
 requires write access to the output directory. Invalid input and I/O failures
 are reported with a nonzero exit status.
 
-Conversion uses bounded memory and temporary disk storage proportional to
-the number of pixels, in addition to the output file. Building requires a
-POSIX system; the repository does not include a prebuilt executable.
+PPM, non-interlaced PNG, and baseline JPEG use memory bounded by image width,
+and temporary disk storage proportional to the number of pixels, in addition
+to the output file. Interlaced PNG also uses a temporary raster on disk.
+Progressive and other multi-scan JPEGs may require memory proportional to the
+image size inside libjpeg. Allocation and temporary-storage failures are
+reported as errors. Input can be a FIFO; it is opened once and never rewound.
+The repository does not include a prebuilt executable.
+
+To add a format, implement a decoder that reads sequentially from the supplied
+stream, initializes image dimensions and maxValue, calls startImage and sends
+each RGB pixel to stagePixel in row order, then register it in the decoders
+table in readImage. The shared luminance and ASCII rendering need no changes.
 
 Run the tests with Python 3 and GCC:
 python3 -B -m unittest discover -s tests -v

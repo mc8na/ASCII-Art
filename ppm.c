@@ -400,8 +400,8 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img)
     state->error.base.emit_message = jpegMessage;
     if (setjmp(state->error.jump))
         goto cleanup;
-    jpeg_create_decompress(&state->jpeg);
     state->created = true;
+    jpeg_create_decompress(&state->jpeg);
     jpeg_stdio_src(&state->jpeg, fp);
     jpeg_read_header(&state->jpeg, TRUE);
     bool cmyk = state->jpeg.jpeg_color_space == JCS_CMYK ||
