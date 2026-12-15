@@ -9,3 +9,4 @@ Run:
 Use 0 for the original brightness or 1 to stretch the image's luminance
 range for greater contrast. Uniform-brightness images are unchanged. Both
 modes map darker pixels to denser characters; mode 1 no longer inverts them.
+The mode argument must be exactly 0 or 1.

@@ -1,4 +1,7 @@
+import os
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,6 +116,16 @@ class PPMCLITests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"Usage:", result.stderr)
 
+    def test_invalid_mode_reports_error(self):
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")
+        for mode in ("", "garbage", "0x", "01", " 0", "+1", "-0", "999999999999999999999"):
+            with self.subTest(mode=mode):
+                result = self.run_ppm(image, self.output, mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"contrast_flag must be 0 or 1", result.stderr)
+                self.assertFalse(self.output.exists())
+
     def test_missing_input_reports_error(self):
         result = self.run_ppm(self.directory / "missing.ppm", self.output, "0")
         self.assertNotEqual(result.returncode, 0)
@@ -177,6 +190,52 @@ class PPMCLITests(unittest.TestCase):
         result = self.run_ppm(ROOT / "Ski.ppm", self.directory / "missing" / "out", "0")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"Unable to open", result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux directory read errors")
+    def test_input_read_error_reports_error(self):
+        result = self.run_ppm(self.directory, self.output, "0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Error reading image", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires GNU stdio")
+    def test_raster_read_error_reports_error(self):
+        executable = self.directory / "ppm-with-read-error"
+        subprocess.run(
+            [
+                "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-o", str(executable), str(ROOT / "ppm.c"),
+                str(ROOT / "tests" / "inject_read_error.c"), "-Wl,--wrap=fopen",
+            ],
+            check=True,
+        )
+        result = subprocess.run(
+            [str(executable), "simulated-read-error", str(self.output), "0"],
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Error reading image", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(
+        Path("/dev/full").exists()
+        and stat.S_ISCHR(Path("/dev/full").stat().st_mode)
+        and os.access("/dev/full", os.W_OK),
+        "requires writable /dev/full",
+    )
+    def test_output_write_or_close_failure_reports_error(self):
+        image = self.directory / "pixel.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")
+        for source in (image, ROOT / "Ski.ppm"):
+            with self.subTest(source=source):
+                result = self.run_ppm(source, "/dev/full", "0")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(
+                    b"Error writing output file" in result.stderr
+                    or b"Error closing output file" in result.stderr,
+                    result.stderr,
+                )
 
     def test_header_comments_and_whitespace(self):
         image = self.directory / "comments.ppm"

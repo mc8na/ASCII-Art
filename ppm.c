@@ -4,6 +4,7 @@
 #include <math.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct {
      uint16_t red, green, blue;
@@ -107,6 +108,14 @@ ReadResult readSample(FILE *fp, size_t maxValue, uint16_t *value)
     return READ_OK;
 }
 
+void reportImageReadError(FILE *fp, const char *filename, const char *message)
+{
+    if (ferror(fp))
+        fprintf(stderr, "Error reading image '%s'\n", filename);
+    else
+        fprintf(stderr, "%s '%s'\n", message, filename);
+}
+
 PPMImage* readPPM(const char *filename)
 {
     PPMImage *img = NULL;
@@ -123,12 +132,12 @@ PPMImage* readPPM(const char *filename)
 
     //read image format
     if (getc(fp) != 'P' || getc(fp) != '6') {
-         fprintf(stderr, "Invalid image format (must be 'P6')\n");
+         reportImageReadError(fp, filename, "Invalid image format (must be 'P6') in");
          goto fail;
     }
     c = getc(fp);
     if (c == EOF || (!isspace((unsigned char)c) && c != '#')) {
-        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        reportImageReadError(fp, filename, "Invalid image header in");
         goto fail;
     }
     ungetc(c, fp);
@@ -145,28 +154,28 @@ PPMImage* readPPM(const char *filename)
     if (result == READ_OK)
         result = readHeaderNumber(fp, &img->y);
     if (result == READ_TRUNCATED) {
-        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        reportImageReadError(fp, filename, "Invalid image header in");
         goto fail;
     }
     if (result != READ_OK || img->x == 0 || img->y == 0 ||
         img->x > SIZE_MAX / img->y ||
         img->x * img->y > SIZE_MAX / sizeof(PPMPixel) ||
         img->x * img->y > SIZE_MAX / sizeof(TXTPixel)) {
-        fprintf(stderr, "Invalid image size (error loading '%s')\n", filename);
+        reportImageReadError(fp, filename, "Invalid image size in");
         goto fail;
     }
 
     result = readHeaderNumber(fp, &img->maxValue);
     if (result == READ_TRUNCATED) {
-        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        reportImageReadError(fp, filename, "Invalid image header in");
         goto fail;
     }
     if (result != READ_OK || img->maxValue == 0 || img->maxValue > 65535) {
-        fprintf(stderr, "Invalid rgb component (error loading '%s')\n", filename);
+        reportImageReadError(fp, filename, "Invalid rgb component in");
         goto fail;
     }
     if (!readRasterSeparator(fp)) {
-        fprintf(stderr, "Invalid image header in '%s'\n", filename);
+        reportImageReadError(fp, filename, "Invalid image header in");
         goto fail;
     }
     //memory allocation for pixel data
@@ -185,15 +194,20 @@ PPMImage* readPPM(const char *filename)
             result = readSample(fp, img->maxValue, samples[channel]);
             if (result != READ_OK) {
                 if (result == READ_INVALID)
-                    fprintf(stderr, "Invalid pixel value in '%s'\n", filename);
+                    reportImageReadError(fp, filename, "Invalid pixel value in");
                 else
-                    fprintf(stderr, "Error loading image '%s'\n", filename);
+                    reportImageReadError(fp, filename, "Error loading image");
                 goto fail;
             }
         }
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "Error closing input file '%s'\n", filename);
+        free(img->data);
+        free(img);
+        return NULL;
+    }
     return img;
 
 fail:
@@ -201,7 +215,8 @@ fail:
         free(img->data);
         free(img);
     }
-    fclose(fp);
+    if (fclose(fp) != 0)
+        fprintf(stderr, "Error closing input file '%s'\n", filename);
     return NULL;
 }
 
@@ -209,6 +224,7 @@ bool writeTXT(const char* filename, TXTImage* img)
 {
     FILE* fp;
     size_t offset = 0;
+    bool success = true;
     //open file for output
     fp = fopen(filename, "wb");
     if (!fp) {
@@ -217,13 +233,20 @@ bool writeTXT(const char* filename, TXTImage* img)
     }
 
     for (size_t i = 0; i < img->y; ++i) {
-        fwrite(img->data+(offset), 1, img->x, fp);
-        fprintf(fp, "\n");
+        if (fwrite(img->data + offset, 1, img->x, fp) != img->x ||
+            fputc('\n', fp) == EOF) {
+            fprintf(stderr, "Error writing output file '%s'\n", filename);
+            success = false;
+            break;
+        }
         offset += img->x;
     }
 
-    fclose(fp);
-    return true;
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "Error closing output file '%s'\n", filename);
+        success = false;
+    }
+    return success;
 }
 
 double pixelBrightness(PPMPixel ppmpix, size_t maxValue)
@@ -311,13 +334,11 @@ int main(int argc, char* argv[]){
 
     const char* inputFileName = argv[1];
     const char* outputFileName = argv[2];
-    int contrastFlag = atoi(argv[3]);
-
-    if (contrastFlag != 0 && contrastFlag != 1) {
+    if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
         fprintf(stderr, "Error: contrast_flag must be 0 or 1\n");
         return 1;
-    } else
-        contrast = (contrastFlag == 1);
+    }
+    contrast = (argv[3][0] == '1');
 
     PPMImage* ppmImage = readPPM(inputFileName);
     if (!ppmImage)
