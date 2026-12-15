@@ -6,4 +6,6 @@ gcc -g -o ppm ppm.c
 Run:
 ./ppm <input_ppm_file> <output_txt_file> <0/1>
 
-where 0/1 determines whether contrast is applied to the image colors or not.
+Use 0 for the original brightness or 1 to stretch the image's luminance
+range for greater contrast. Uniform-brightness images are unchanged. Both
+modes map darker pixels to denser characters; mode 1 no longer inverts them.

@@ -26,9 +26,6 @@ typedef struct {
 
 char characters[] = {'`','.','-',':','|','+','x','=','X','#','@'};
 
-double maxBrightness = 0.0;
-double minBrightness = 255.0;
-
 bool contrast;
 
 typedef enum {
@@ -229,7 +226,7 @@ bool writeTXT(const char* filename, TXTImage* img)
     return true;
 }
 
-TXTPixel convertPPMPixelToTXTPixel(PPMPixel ppmpix, size_t maxValue)
+double pixelBrightness(PPMPixel ppmpix, size_t maxValue)
 {
     double red = ppmpix.red;
     double green = ppmpix.green;
@@ -239,19 +236,24 @@ TXTPixel convertPPMPixelToTXTPixel(PPMPixel ppmpix, size_t maxValue)
         green = green * 255.0 / maxValue;
         blue = blue * 255.0 / maxValue;
     }
-    double brightness = 0.299*red + 0.587*green + 0.114*blue;
-    brightness /= 25.5;
+    return (0.299*red + 0.587*green + 0.114*blue) / 25.5;
+}
+
+uint32_t pixelLuminance(PPMPixel pixel)
+{
+    return 299u * (uint32_t)pixel.red + 587u * (uint32_t)pixel.green +
+           114u * (uint32_t)pixel.blue;
+}
+
+TXTPixel convertPPMPixelToTXTPixel(double brightness)
+{
+    if (brightness < 0.0)
+        brightness = 0.0;
     if (brightness > 10.0)
         brightness = 10.0;
 
-    int idx;
-    if (contrast)
-        idx = (int) brightness;
-    else
-        idx = 10-(int)brightness;
-
     TXTPixel txtpix;
-    txtpix.c = characters[idx];
+    txtpix.c = characters[10 - (int)brightness];
     return txtpix;
 }
 
@@ -274,8 +276,29 @@ TXTImage* convertPPMImageToTXTImage(PPMImage* img)
         free(txt);
         return NULL;
     }
-    for (size_t i = 0; i < img->x * img->y; ++i) {
-        txt->data[i] = convertPPMPixelToTXTPixel(img->data[i], img->maxValue);
+    size_t pixelCount = img->x * img->y;
+    uint32_t minLuminance = pixelLuminance(img->data[0]);
+    uint32_t maxLuminance = minLuminance;
+    if (contrast) {
+        for (size_t i = 1; i < pixelCount; ++i) {
+            uint32_t luminance = pixelLuminance(img->data[i]);
+            if (luminance < minLuminance)
+                minLuminance = luminance;
+            if (luminance > maxLuminance)
+                maxLuminance = luminance;
+        }
+    }
+
+    for (size_t i = 0; i < pixelCount; ++i) {
+        double brightness;
+        if (contrast && maxLuminance != minLuminance) {
+            uint32_t luminance = pixelLuminance(img->data[i]);
+            brightness = 10.0 * (luminance - minLuminance) /
+                         (maxLuminance - minLuminance);
+        } else {
+            brightness = pixelBrightness(img->data[i], img->maxValue);
+        }
+        txt->data[i] = convertPPMPixelToTXTPixel(brightness);
     }
     return txt;
 }

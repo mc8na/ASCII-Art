@@ -51,6 +51,11 @@ class PPMCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), (ROOT / "Ski.txt").read_bytes())
 
+    def test_mode_one_sample_matches_contrast_output(self):
+        result = self.run_ppm(ROOT / "Ski.ppm", self.output, "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), (ROOT / "Ski_contrast.txt").read_bytes())
+
     def test_mode_zero_grayscale_mapping(self):
         image = self.directory / "gray.ppm"
         image.write_bytes(
@@ -59,6 +64,49 @@ class PPMCLITests(unittest.TestCase):
         result = self.run_ppm(image, self.output, "0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@+`\n")
+
+    def test_contrast_stretches_grayscale_without_reversing_polarity(self):
+        image = self.directory / "contrast.ppm"
+        for maximum, scale in ((255, 1), (65535, 257)):
+            with self.subTest(maximum=maximum):
+                width = 1 if maximum < 256 else 2
+                samples = [value * scale for value in (40, 40, 40, 90, 90, 90, 140, 140, 140)]
+                raster = b"".join(value.to_bytes(width, "big") for value in samples)
+                image.write_bytes(f"P6\n3 1\n{maximum}\n".encode() + raster)
+                normal = self.run_ppm(image, self.output, "0")
+                self.assertEqual(normal.returncode, 0, normal.stderr)
+                self.assertEqual(self.output.read_bytes(), b"#=+\n")
+                stretched = self.run_ppm(image, self.output, "1")
+                self.assertEqual(stretched.returncode, 0, stretched.stderr)
+                self.assertEqual(self.output.read_bytes(), b"@+`\n")
+
+    def test_contrast_stretches_luminance_not_individual_channels(self):
+        image = self.directory / "color-contrast.ppm"
+        image.write_bytes(
+            b"P6\n3 1\n255\n" + bytes([0, 0, 100, 100, 0, 0, 0, 100, 0])
+        )
+        result = self.run_ppm(image, self.output, "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@=`\n")
+
+    def test_contrast_leaves_uniform_brightness_unchanged(self):
+        image = self.directory / "uniform.ppm"
+        fixtures = []
+        for maximum, scale in ((255, 1), (65535, 257)):
+            width = 1 if maximum < 256 else 2
+            for value in (0, 64, 255):
+                raster = (value * scale).to_bytes(width, "big") * 6
+                fixtures.append((maximum, raster))
+        fixtures.append((65535, b"\x2c\x88\x00\x00\x00\x00\x00\x00\x00\x00\x74\xcc"))
+        for maximum, raster in fixtures:
+            with self.subTest(maximum=maximum, raster=raster):
+                image.write_bytes(f"P6\n2 1\n{maximum}\n".encode() + raster)
+                normal = self.run_ppm(image, self.output, "0")
+                self.assertEqual(normal.returncode, 0, normal.stderr)
+                expected = self.output.read_bytes()
+                stretched = self.run_ppm(image, self.output, "1")
+                self.assertEqual(stretched.returncode, 0, stretched.stderr)
+                self.assertEqual(self.output.read_bytes(), expected)
 
     def test_missing_arguments_report_usage(self):
         result = self.run_ppm()
