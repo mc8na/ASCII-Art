@@ -11,7 +11,7 @@ on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Run:
-./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy]
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE]
 
 By default, each pixel starts as one 1x1 block. --block-size N averages NxN
 blocks first, reducing the number of columns to ceil(width/N); partial blocks
@@ -30,6 +30,62 @@ pixels to denser characters. Mode 1 previously inverted the mapping instead.
 Both modes use exact integer brightness quantization; a small number of
 mode-0 characters may differ from earlier versions at brightness boundaries.
 
+Character palettes:
+
+The default palette is the original 11-character set. `--charset legacy`
+selects it explicitly. `--charset measured` selects all 95 printable ASCII
+characters, weighted by measured darkness; `--charset balanced` selects an
+11-character set sampled at approximately even darkness intervals. The
+converter maps each input brightness to the nearest measured glyph density.
+`--characters CHARS` selects a custom subset of the measured characters. Quote
+the argument when it contains spaces, for example:
+
+./ppm-ascii photo.jpg measured.txt 1 --charset measured
+./ppm-ascii photo.jpg balanced.txt 1 --charset balanced
+./ppm-ascii photo.jpg custom.txt 1 --characters " .@"
+
+`--palette FILE` loads a measured font profile, selects the full measured set
+unless another charset is specified, and adjusts aspect correction using that
+font's cell advance. Create a profile for another monospaced TrueType font with:
+
+python3 measure_palette.py --font /path/to/Mono.ttf --profile mono.palette --report mono-palette.txt
+./ppm-ascii photo.jpg mono.txt 1 --palette mono.palette --charset balanced
+
+The custom set must contain one or more unique printable ASCII characters.
+Its order does not affect the mapping; glyphs are ordered by measured
+darkness. The existing set remains the default, so old commands keep their
+character mapping. The complete sorted measurements and the balanced set are
+in character_palette.txt. The default catalog was measured in 12 pt DejaVu Sans Mono
+cells with 1.2-em line spacing, black on white, rasterized at 300 DPI; each
+cell's average brightness includes its blank area and antialiasing. The font
+bounding box is centered vertically in the cell; each glyph is rendered in a
+repeated 3x3 grid and the center cell is measured to include neighboring
+overhangs. Darkness is defined as one minus normalized average brightness.
+Printable glyphs do not cover the full black-to-white range: very dark input
+values may map to the same darkest glyph. The balanced set, from lightest to
+darkest, is ` -:!\[CaE8@`. The sorted measurements are in
+character_palette.txt, and character_palette.h contains the generated weights
+used by the converter's default profile. Regenerate the default profile and
+report with:
+
+python3 measure_palette.py
+
+To regenerate the compiled-in default weights as well:
+
+python3 measure_palette.py --header character_palette.h
+
+The script uses ReportLab and PyMuPDF from requirements.txt. It accepts a
+monospaced font only when all printable ASCII glyphs have the same advance.
+The profile records the font's SHA-256, advance, and line spacing so the PDF
+renderer can reject a mismatched font. Font size and measurement DPI remain
+12 pt and 300 DPI; line spacing is 1.2 em.
+Compare the old and balanced palettes with the same input and settings:
+
+./ppm-ascii Ski.ppm legacy.txt 1 --charset legacy
+./ppm-ascii Ski.ppm balanced.txt 1 --charset balanced
+python3 ascii_pdf.py legacy.txt legacy.pdf
+python3 ascii_pdf.py balanced.txt balanced.pdf
+
 Example:
 ./ppm-ascii Ski.ppm art.txt 1
 ./ppm-ascii photo.jpg art.txt 0
@@ -38,18 +94,21 @@ Example:
 
 Printable PDF:
 
-Install Python 3, the dependencies in requirements.txt, and DejaVu Sans Mono
-(for example, the fonts-dejavu-core package on Debian/Ubuntu). Then run:
+Install Python 3, the dependencies in requirements.txt, and a monospaced
+TrueType font (DejaVu Sans Mono by default; for example, the fonts-dejavu-core
+package on Debian/Ubuntu). Then run:
 
 python3 -m pip install -r requirements.txt
 python3 ascii_pdf.py art.txt art.pdf
 python3 ascii_pdf.py art.txt poster.pdf --page-size 24x36
 python3 ascii_pdf.py art.txt landscape.pdf --page-size A4 --landscape --margin 0.5
 python3 ascii_pdf.py document.pdf ascii-document.pdf
+python3 ascii_pdf.py document.pdf custom-font.pdf --font /path/to/Mono.ttf \
+  --palette mono.palette --charset balanced
 
-The helper embeds DejaVu Sans Mono and uses 1.2-em fixed line spacing. Its
-default font path is /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
-use --font PATH if it is elsewhere. For text input, the input must be a
+The helper embeds the selected monospaced font and uses 1.2-em fixed line
+spacing. Its default font path is /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
+use --font PATH to select another monospaced TrueType font. For text input, the input must be a
 nonempty rectangular grid of printable ASCII, with LF line endings. Spaces,
 including trailing spaces, count as characters. For text input, the helper uses
 one page without wrapping or truncation, centered inside 0.5-inch margins by
@@ -64,6 +123,8 @@ font, and can be printed at its page size; enlarging it does not add detail.
 For PDF input, the helper renders every source page at 150 DPI by default,
 converts each page to ASCII using the adjacent ppm-ascii executable, and writes
 all pages to one output PDF while preserving each page's size and orientation.
+When using a non-default font for PDF input, pass a profile measured with that
+exact font; `--charset` and `--characters` select its measured symbols.
 The default block size targets about 120 ASCII columns per page; use --dpi,
 --block-size, and --contrast to adjust conversion. Use --converter if the
 ppm-ascii executable is elsewhere. DPI can be from 1 to 600, and rendered

@@ -73,6 +73,53 @@ class PPMCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@+`\n")
 
+    def test_explicit_legacy_charset_matches_default(self):
+        default = self.run_ppm(ROOT / "Ski.ppm", self.output, "0", "--block-size", "1")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        expected = self.output.read_bytes()
+        explicit = self.run_ppm(ROOT / "Ski.ppm", self.output, "0", "--block-size", "1",
+                                "--charset", "legacy")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(self.output.read_bytes(), expected)
+
+    def test_measured_palettes_map_black_and_white_to_extremes(self):
+        image = self.directory / "palette-extremes.ppm"
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([0, 0, 0, 255, 255, 255]))
+        for charset in ("measured", "balanced"):
+            with self.subTest(charset=charset):
+                result = self.run_ppm(image, self.output, "0", "--legacy", "--charset", charset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"@ \n")
+
+    def test_custom_character_set_uses_measured_density(self):
+        image = self.directory / "custom-palette.ppm"
+        image.write_bytes(
+            b"P6\n3 1\n255\n" + bytes([0, 0, 0, 249, 249, 249, 255, 255, 255])
+        )
+        result = self.run_ppm(image, self.output, "0", "--legacy", "--characters", " .@")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@. \n")
+
+        result = self.run_ppm(image, self.output, "0", "--legacy", "--characters", "x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"xxx\n")
+
+    def test_invalid_character_sets_report_errors(self):
+        image = self.directory / "invalid-palette.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")
+        for options, message in (
+            (("--charset", "unknown"), b"Invalid charset"),
+            (("--characters", ""), b"1 to 95"),
+            (("--characters", "aa"), b"duplicates"),
+            (("--characters", "a\n"), b"printable ASCII"),
+            (("--charset", "balanced", "--characters", "x"), b"cannot be combined"),
+        ):
+            with self.subTest(options=options):
+                result = self.run_ppm(image, self.output, "0", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(self.output.exists())
+
     def test_contrast_stretches_grayscale_without_reversing_polarity(self):
         image = self.directory / "contrast.ppm"
         for maximum, scale in ((255, 1), (65535, 257)):

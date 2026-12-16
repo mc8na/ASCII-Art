@@ -2,6 +2,7 @@
 """Lay out an ASCII text grid or rendered PDF pages in a printable PDF."""
 
 import argparse
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -11,7 +12,6 @@ import sys
 import tempfile
 
 DEFAULT_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-REFERENCE_ADVANCE = 1233 / 2048
 LEADING = 1.2
 MAX_PAGE_POINTS = 14400
 MAX_RENDER_PIXELS = 50_000_000
@@ -75,12 +75,50 @@ def load_pdf_backend(font_path):
         font = TTFont("ASCIIArtMono", str(font_path))
     except (OSError, TTFError) as exc:
         raise ValueError(f"unable to load font '{font_path}': {exc}") from exc
+    advance = font.face.charWidths.get(ord("M"))
+    if advance is None:
+        raise ValueError("font must contain a printable ASCII M glyph")
     for code in range(32, 127):
         width = font.face.charWidths.get(code)
-        if width is None or abs(width / 1000 - REFERENCE_ADVANCE) > 0.000001:
-            raise ValueError("font must be monospaced with the DejaVu Sans Mono reference advance")
+        if width is None or abs(width - advance) > 0.001:
+            raise ValueError("font must contain printable ASCII glyphs with equal advances")
     pdfmetrics.registerFont(font)
     return canvas, font
+
+
+def read_palette_metrics(path, font_path):
+    try:
+        with path.open(encoding="ascii") as stream:
+            if stream.readline().strip() != "ASCIIART-PALETTE 1":
+                raise ValueError("unsupported palette profile format")
+            fields = {}
+            for expected in ("font_size", "dpi", "font_sha256", "advance", "leading"):
+                parts = stream.readline().split()
+                if len(parts) != 2 or parts[0] != expected:
+                    raise ValueError("invalid palette profile metadata")
+                fields[expected] = parts[1]
+        font_size = int(fields["font_size"])
+        dpi = int(fields["dpi"])
+        advance = float(fields["advance"])
+        leading = float(fields["leading"])
+        font_digest = hashlib.sha256(font_path.read_bytes()).hexdigest()
+    except (OSError, UnicodeError, KeyError, ValueError) as exc:
+        raise ValueError(f"unable to read palette profile '{path}': {exc}") from exc
+    if (font_size <= 0 or dpi <= 0 or not math.isfinite(advance) or
+            not math.isfinite(leading) or advance <= 0 or leading <= 0):
+        raise ValueError(f"invalid metrics in palette profile '{path}'")
+    if fields["font_sha256"] != font_digest:
+        raise ValueError("palette profile was measured with a different font file")
+    return advance, leading
+
+
+def validate_palette_font(font, font_path, palette_path):
+    profile_advance, profile_leading = read_palette_metrics(palette_path, font_path)
+    font_advance = font.face.charWidths[ord("M")] / 1000
+    if abs(profile_advance - font_advance) > 0.000001:
+        raise ValueError("palette profile advance does not match the selected PDF font")
+    if abs(profile_leading - LEADING) > 0.000001:
+        raise ValueError("palette profile line spacing does not match the PDF renderer")
 
 
 def draw_grid(rows, pdf, font, page, margin):
@@ -118,8 +156,10 @@ def render(rows, output, font_path, page, margin):
     pdf.save()
 
 
-def render_pages(pages, output, font_path, margin):
+def render_pages(pages, output, font_path, margin, palette_path=None):
     canvas, font = load_pdf_backend(font_path)
+    if palette_path is not None:
+        validate_palette_font(font, font_path, palette_path)
     page_iterator = iter(pages)
     try:
         rows, page = next(page_iterator)
@@ -132,7 +172,8 @@ def render_pages(pages, output, font_path, margin):
     pdf.save()
 
 
-def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size):
+def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
+              charset, characters, palette):
     try:
         import pymupdf as fitz
     except ImportError as exc:
@@ -180,6 +221,12 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size):
                 )
                 command = [str(converter), str(image_path), str(text_path), contrast,
                            "--block-size", str(chosen_block)]
+                if charset is not None:
+                    command.extend(("--charset", charset))
+                if characters is not None:
+                    command.extend(("--characters", characters))
+                if palette is not None:
+                    command.extend(("--palette", str(palette)))
                 result = subprocess.run(
                     command, capture_output=True, text=True, encoding="utf-8", errors="replace"
                 )
@@ -195,7 +242,8 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size):
 
 
 def create_pdf(input_path, output_path, font_path, page, margin, *, converter=None,
-               dpi=DEFAULT_DPI, contrast="0", block_size=None):
+               dpi=DEFAULT_DPI, contrast="0", block_size=None, charset=None,
+               characters=None, palette=None):
     is_pdf = is_pdf_file(input_path)
     try:
         info = output_path.lstat()
@@ -213,9 +261,10 @@ def create_pdf(input_path, output_path, font_path, page, margin, *, converter=No
                 converter = converter or Path(__file__).with_name("ppm-ascii")
                 with tempfile.TemporaryDirectory(prefix="ascii-pdf-pages-") as directory:
                     pages = pdf_grids(
-                        input_path, converter, Path(directory), dpi, contrast, block_size
+                        input_path, converter, Path(directory), dpi, contrast, block_size,
+                        charset, characters, palette
                     )
-                    render_pages(pages, stream, font_path, margin)
+                    render_pages(pages, stream, font_path, margin, palette)
             else:
                 rows = read_grid(input_path)
                 render(rows, stream, font_path, page, margin)
@@ -232,7 +281,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="ASCII text grid or PDF document")
     parser.add_argument("output", type=Path, help="PDF output file")
-    parser.add_argument("--font", type=Path, default=Path(DEFAULT_FONT), help="DejaVu Sans Mono TTF path")
+    parser.add_argument("--font", type=Path, default=Path(DEFAULT_FONT),
+                        help="monospaced TTF font path")
     parser.add_argument("--page-size", type=parse_page, default=None,
                         help="text input: Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
     parser.add_argument("--landscape", action="store_true",
@@ -245,6 +295,11 @@ def main():
                         help="contrast mode for PDF input (default: 0)")
     parser.add_argument("--block-size", type=int,
                         help="pixel averaging block for PDF input (default: fit about 120 columns)")
+    parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
+                        help="character palette for PDF input")
+    parser.add_argument("--characters", help="custom measured character subset for PDF input")
+    parser.add_argument("--palette", type=Path,
+                        help="measured palette profile for PDF input and its selected font")
     args = parser.parse_args()
     if args.dpi <= 0 or args.dpi > 600:
         parser.error("--dpi must be between 1 and 600")
@@ -256,15 +311,21 @@ def main():
         is_pdf = is_pdf_file(args.input)
         if is_pdf and (args.page_size is not None or args.landscape):
             parser.error("PDF input preserves each source page's size and orientation")
+        if args.charset is not None and args.characters is not None:
+            parser.error("--charset and --characters cannot be combined")
+        if is_pdf and args.palette is None and args.font.resolve() != Path(DEFAULT_FONT).resolve():
+            parser.error("PDF input with a non-default --font requires its matching --palette")
         if not is_pdf and (
             args.converter is not None or args.dpi != DEFAULT_DPI or
-            args.contrast != "0" or args.block_size is not None
+            args.contrast != "0" or args.block_size is not None or
+            args.charset is not None or args.characters is not None or args.palette is not None
         ):
             parser.error("PDF conversion options can only be used with PDF input")
         create_pdf(
             args.input, args.output, args.font, tuple(n * 72 for n in page),
             args.margin * 72, converter=args.converter, dpi=args.dpi,
-            contrast=args.contrast, block_size=args.block_size
+            contrast=args.contrast, block_size=args.block_size, charset=args.charset,
+            characters=args.characters, palette=args.palette
         )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

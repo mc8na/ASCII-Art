@@ -17,7 +17,11 @@
 #include <png.h>
 #include <webp/decode.h>
 
-static const char characters[] = "`.-:|+x=X#@";
+#include "character_palette.h"
+
+#define PRINTABLE_ASCII_COUNT 95u
+
+static const char legacyCharacters[] = "`.-:|+x=X#@";
 
 typedef enum {
     READ_OK,
@@ -31,6 +35,13 @@ typedef struct {
     struct stat inputStat;
     FILE *luminance;
 } Image;
+
+typedef struct {
+    CharacterPaletteEntry measured[PRINTABLE_ASCII_COUNT];
+    CharacterPaletteEntry balanced[PRINTABLE_ASCII_COUNT];
+    size_t measuredCount, balancedCount;
+    long double advance, leading;
+} PaletteProfile;
 
 static ReadResult readHeaderNumber(FILE *fp, size_t *value)
 {
@@ -552,7 +563,36 @@ static bool sameFile(const struct stat *a, const struct stat *b)
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
-static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img, bool contrast)
+static unsigned char selectMeasuredCharacter(uint32_t darkness,
+                                             const CharacterPaletteEntry *palette,
+                                             size_t paletteCount)
+{
+    size_t nearest = 0;
+    uint32_t nearestDistance = UINT32_MAX;
+    for (size_t i = 0; i < paletteCount; ++i) {
+        uint32_t distance = palette[i].darkness > darkness ?
+                            palette[i].darkness - darkness :
+                            darkness - palette[i].darkness;
+        if (distance < nearestDistance) {
+            nearest = i;
+            nearestDistance = distance;
+        }
+    }
+    return palette[nearest].character;
+}
+
+static unsigned char selectCharacter(uint32_t luminance, uint32_t low, uint32_t high,
+                                     const CharacterPaletteEntry *palette, size_t paletteCount)
+{
+    uint32_t darkness = (uint32_t)(((uint64_t)(high - luminance) *
+                                    CHARACTER_PALETTE_MAX_DARKNESS +
+                                    (high - low) / 2) / (high - low));
+    return selectMeasuredCharacter(darkness, palette, paletteCount);
+}
+
+static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
+                              bool contrast, bool legacyPalette,
+                              const CharacterPaletteEntry *palette, size_t paletteCount)
 {
     uint32_t low = 0;
     uint32_t high = (uint32_t)img->maxValue * 1000u;
@@ -567,8 +607,14 @@ static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img, 
                 fprintf(stderr, "Error reading temporary image data\n");
                 return false;
             }
-            size_t index = 10u - (size_t)(10ull * (luminance - low) / (high - low));
-            if (fputc(characters[index], fp) == EOF) {
+            unsigned char character;
+            if (legacyPalette) {
+                size_t index = 10u - (size_t)(10ull * (luminance - low) / (high - low));
+                character = (unsigned char)legacyCharacters[index];
+            } else {
+                character = selectCharacter(luminance, low, high, palette, paletteCount);
+            }
+            if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 return false;
             }
@@ -606,12 +652,13 @@ static bool readBlockRow(Image *img, size_t block, size_t columns,
 }
 
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
-                              bool contrast, size_t block)
+                              bool contrast, size_t block, bool legacyPalette,
+                              const CharacterPaletteEntry *palette, size_t paletteCount,
+                              long double rowRatio)
 {
     size_t columns = 1 + (img->width - 1) / block;
     size_t blockRows = 1 + (img->height - 1) / block;
-    /* DejaVu Sans Mono advance 1233/2048 em, with 1.2 em leading. */
-    size_t rows = (size_t)((long double)blockRows * 2055 / 4096 + 0.5L);
+    size_t rows = (size_t)((long double)blockRows * rowRatio + 0.5L);
     if (!rows)
         rows = 1;
     if (columns > SIZE_MAX / sizeof(long double)) {
@@ -661,12 +708,20 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                 value = low;
             if (value > high)
                 value = high;
-            long double scaled = 10 * (value - low) / (high - low);
-            scaled += 64 * LDBL_EPSILON * (1 + scaled);
-            if (scaled > 10)
-                scaled = 10;
-            size_t index = 10u - (size_t)scaled;
-            if (fputc(characters[index], fp) == EOF) {
+            unsigned char character;
+            if (legacyPalette) {
+                long double scaled = 10 * (value - low) / (high - low);
+                scaled += 64 * LDBL_EPSILON * (1 + scaled);
+                if (scaled > 10)
+                    scaled = 10;
+                size_t index = 10u - (size_t)scaled;
+                character = (unsigned char)legacyCharacters[index];
+            } else {
+                uint32_t darkness = (uint32_t)((high - value) *
+                                   CHARACTER_PALETTE_MAX_DARKNESS / (high - low) + 0.5L);
+                character = selectMeasuredCharacter(darkness, palette, paletteCount);
+            }
+            if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 goto done;
             }
@@ -684,7 +739,9 @@ done:
 }
 
 static bool writeImage(const char *filename, Image *img, bool contrast,
-                       bool legacy, size_t block)
+                       bool legacy, size_t block, bool legacyPalette,
+                       const CharacterPaletteEntry *palette, size_t paletteCount,
+                       long double rowRatio)
 {
     struct stat outputStat;
     bool exists = lstat(filename, &outputStat) == 0;
@@ -770,8 +827,10 @@ static bool writeImage(const char *filename, Image *img, bool contrast,
         }
     }
 
-    success = legacy ? writeLegacyPixels(fp, filename, img, contrast) :
-                       writeScaledPixels(fp, filename, img, contrast, block);
+    success = legacy ? writeLegacyPixels(fp, filename, img, contrast, legacyPalette,
+                                         palette, paletteCount) :
+                       writeScaledPixels(fp, filename, img, contrast, block, legacyPalette,
+                                         palette, paletteCount, rowRatio);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -803,10 +862,180 @@ cleanup:
     return success;
 }
 
+static bool readProfileInteger(FILE *fp, const char *expected, unsigned int *value)
+{
+    char field[32];
+    if (fscanf(fp, "%31s %u", field, value) != 2 || strcmp(field, expected) != 0)
+        return false;
+    return true;
+}
+
+static bool readProfileMetric(FILE *fp, const char *expected, long double *value)
+{
+    char field[32], text[64], *end;
+    if (fscanf(fp, "%31s %63s", field, text) != 2 || strcmp(field, expected) != 0)
+        return false;
+    errno = 0;
+    long double parsed = strtold(text, &end);
+    if (errno == ERANGE || *end || !(parsed > 0) || parsed > 10)
+        return false;
+    *value = parsed;
+    return true;
+}
+
+static bool readProfileHash(FILE *fp)
+{
+    char field[32], digest[65];
+    if (fscanf(fp, "%31s %64s", field, digest) != 2 ||
+        strcmp(field, "font_sha256") != 0 || strlen(digest) != 64)
+        return false;
+    for (size_t i = 0; i < 64; ++i) {
+        if (!isxdigit((unsigned char)digest[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool loadPaletteProfile(const char *filename, PaletteProfile *profile)
+{
+    FILE *fp = fopen(filename, "r");
+    if (!fp) {
+        fprintf(stderr, "Unable to open palette profile '%s': %s\n", filename, strerror(errno));
+        return false;
+    }
+
+    char magic[32];
+    unsigned int version, fontSize, dpi;
+    bool valid = fscanf(fp, "%31s %u", magic, &version) == 2 &&
+                 strcmp(magic, "ASCIIART-PALETTE") == 0 && version == 1 &&
+                 readProfileInteger(fp, "font_size", &fontSize) && fontSize > 0 &&
+                 fontSize <= 1000 &&
+                 readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
+                 readProfileHash(fp) &&
+                 readProfileMetric(fp, "advance", &profile->advance) &&
+                 readProfileMetric(fp, "leading", &profile->leading) &&
+                 profile->advance / profile->leading <= 2;
+    if (!valid) {
+        fprintf(stderr, "Invalid palette profile '%s'\n", filename);
+        fclose(fp);
+        return false;
+    }
+
+    bool seen[PRINTABLE_ASCII_COUNT] = {false};
+    for (size_t i = 0; i < PRINTABLE_ASCII_COUNT; ++i) {
+        unsigned int code, darkness, balanced;
+        if (fscanf(fp, "%u %u %u", &code, &darkness, &balanced) != 3 ||
+            code < 32 || code > 126 || darkness > CHARACTER_PALETTE_MAX_DARKNESS ||
+            balanced > 1 || seen[code - 32]) {
+            fprintf(stderr, "Invalid character data in palette profile '%s'\n", filename);
+            fclose(fp);
+            return false;
+        }
+        seen[code - 32] = true;
+        profile->measured[i].character = (unsigned char)code;
+        profile->measured[i].darkness = darkness;
+        ++profile->measuredCount;
+        if (balanced) {
+            profile->balanced[profile->balancedCount++] = profile->measured[i];
+        }
+    }
+    int trailing;
+    while ((trailing = fgetc(fp)) != EOF) {
+        if (!isspace((unsigned char)trailing)) {
+            fprintf(stderr, "Unexpected data in palette profile '%s'\n", filename);
+            fclose(fp);
+            return false;
+        }
+    }
+    bool readError = ferror(fp);
+    int closeResult = fclose(fp);
+    if (readError || closeResult != 0 || profile->balancedCount != 11) {
+        fprintf(stderr, "Invalid or unreadable palette profile '%s'\n", filename);
+        return false;
+    }
+    return true;
+}
+
+static bool buildPalette(const char *preset, const char *customCharacters,
+                         const CharacterPaletteEntry *measured, size_t measuredCount,
+                         const CharacterPaletteEntry *balanced, size_t balancedCount,
+                         bool *legacyPalette, const CharacterPaletteEntry **palette,
+                         size_t *paletteCount, CharacterPaletteEntry *customPalette)
+{
+    *legacyPalette = false;
+    if (customCharacters) {
+        size_t length = strlen(customCharacters);
+        bool seen[PRINTABLE_ASCII_COUNT] = {false};
+        if (!length || length > PRINTABLE_ASCII_COUNT) {
+            fprintf(stderr, "--characters must contain 1 to 95 printable ASCII characters\n");
+            return false;
+        }
+        for (size_t i = 0; i < length; ++i) {
+            unsigned char character = (unsigned char)customCharacters[i];
+            if (character < 32 || character > 126) {
+                fprintf(stderr, "--characters accepts printable ASCII only\n");
+                return false;
+            }
+            size_t code = character - 32;
+            if (seen[code]) {
+                fprintf(stderr, "--characters must not contain duplicates\n");
+                return false;
+            }
+            seen[code] = true;
+
+            const CharacterPaletteEntry *entry = NULL;
+            for (size_t j = 0; j < measuredCount; ++j) {
+                if (measured[j].character == character) {
+                    entry = &measured[j];
+                    break;
+                }
+            }
+            if (!entry) {
+                fprintf(stderr, "No measured darkness is available for character code %u\n",
+                        (unsigned int)character);
+                return false;
+            }
+            size_t position = i;
+            while (position > 0 &&
+                   (customPalette[position - 1].darkness > entry->darkness ||
+                    (customPalette[position - 1].darkness == entry->darkness &&
+                     customPalette[position - 1].character > entry->character))) {
+                customPalette[position] = customPalette[position - 1];
+                --position;
+            }
+            customPalette[position] = *entry;
+        }
+        *palette = customPalette;
+        *paletteCount = length;
+        return true;
+    }
+
+    if (strcmp(preset, "legacy") == 0) {
+        *legacyPalette = true;
+        *palette = NULL;
+        *paletteCount = 0;
+        return true;
+    }
+    if (strcmp(preset, "measured") == 0) {
+        *palette = measured;
+        *paletteCount = measuredCount;
+        return true;
+    }
+    if (strcmp(preset, "balanced") == 0) {
+        *palette = balanced;
+        *paletteCount = balancedCount;
+        return true;
+    }
+    fprintf(stderr, "Invalid charset '%s' (use legacy, measured, or balanced)\n", preset);
+    return false;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> "
+                        "[--block-size N | --legacy] [--charset legacy|measured|balanced | "
+                        "--characters CHARS] [--palette FILE]\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
@@ -815,6 +1044,10 @@ int main(int argc, char *argv[])
     }
     size_t block = 1;
     bool legacy = false, blockSpecified = false;
+    bool charsetSpecified = false, charactersSpecified = false, paletteSpecified = false;
+    const char *charset = "legacy";
+    const char *customCharacters = NULL;
+    const char *paletteFilename = NULL;
     for (int i = 4; i < argc; ++i) {
         if (strcmp(argv[i], "--legacy") == 0 && !legacy) {
             legacy = true;
@@ -830,6 +1063,17 @@ int main(int argc, char *argv[])
             }
             block = (size_t)value;
             blockSpecified = true;
+        } else if (strcmp(argv[i], "--charset") == 0 && !charsetSpecified &&
+                   i + 1 < argc) {
+            charset = argv[++i];
+            charsetSpecified = true;
+        } else if (strcmp(argv[i], "--characters") == 0 && !charactersSpecified &&
+                   i + 1 < argc) {
+            customCharacters = argv[++i];
+            charactersSpecified = true;
+        } else if (strcmp(argv[i], "--palette") == 0 && !paletteSpecified && i + 1 < argc) {
+            paletteFilename = argv[++i];
+            paletteSpecified = true;
         } else {
             fprintf(stderr, "Invalid option '%s'\n", argv[i]);
             return 1;
@@ -839,11 +1083,43 @@ int main(int argc, char *argv[])
         fprintf(stderr, "--legacy and --block-size cannot be combined\n");
         return 1;
     }
+    if (charsetSpecified && charactersSpecified) {
+        fprintf(stderr, "--charset and --characters cannot be combined\n");
+        return 1;
+    }
+
+    PaletteProfile profile = {0};
+    const CharacterPaletteEntry *measured = measuredPalette;
+    size_t measuredCount = sizeof(measuredPalette) / sizeof(measuredPalette[0]);
+    const CharacterPaletteEntry *balanced = balancedPalette;
+    size_t balancedCount = sizeof(balancedPalette) / sizeof(balancedPalette[0]);
+    long double rowRatio = 2055.0L / 4096;
+    if (paletteSpecified) {
+        if (!loadPaletteProfile(paletteFilename, &profile))
+            return 1;
+        measured = profile.measured;
+        measuredCount = profile.measuredCount;
+        balanced = profile.balanced;
+        balancedCount = profile.balancedCount;
+        rowRatio = profile.advance / profile.leading;
+        if (!charsetSpecified)
+            charset = "measured";
+    }
+
+    bool legacyPalette;
+    const CharacterPaletteEntry *palette;
+    size_t paletteCount;
+    CharacterPaletteEntry customPalette[PRINTABLE_ASCII_COUNT];
+    if (!buildPalette(charset, customCharacters, measured, measuredCount,
+                      balanced, balancedCount, &legacyPalette, &palette,
+                      &paletteCount, customPalette))
+        return 1;
 
     Image img = {0};
     bool success = readImage(argv[1], &img);
     if (success)
-        success = writeImage(argv[2], &img, argv[3][0] == '1', legacy, block);
+        success = writeImage(argv[2], &img, argv[3][0] == '1', legacy, block,
+                             legacyPalette, palette, paletteCount, rowRatio);
     if (img.luminance && fclose(img.luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;

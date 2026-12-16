@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Measure printable ASCII glyph darkness in a monospaced TrueType font."""
+
+import argparse
+from io import BytesIO
+import hashlib
+from pathlib import Path
+import sys
+
+import pymupdf
+from reportlab.pdfbase.pdfmetrics import registerFont
+from reportlab.pdfbase.ttfonts import TTFError, TTFont
+from reportlab.pdfgen import canvas
+
+import ascii_pdf
+
+
+FONT_SIZE = 12
+DPI = 300
+MAX_DARKNESS = 1_000_000
+CHARACTERS = tuple(range(32, 127))
+FONT_NAME = "PaletteMeasurementFont"
+CELLS_PER_ROW = 3
+CELL_ROWS = 3
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--font", type=Path, default=Path(ascii_pdf.DEFAULT_FONT))
+    parser.add_argument("--header", type=Path,
+                        help="also emit a C header instead of using a runtime profile")
+    parser.add_argument("--profile", type=Path,
+                        default=Path(__file__).with_name("character_palette.profile"))
+    parser.add_argument("--report", type=Path, default=Path(__file__).with_name("character_palette.txt"))
+    return parser.parse_args()
+
+
+def load_font(path):
+    try:
+        font = TTFont(FONT_NAME, str(path))
+    except (OSError, TTFError) as exc:
+        raise ValueError(f"unable to load font '{path}': {exc}") from exc
+    reference_advance = font.face.charWidths.get(ord("M"))
+    if reference_advance is None:
+        raise ValueError("font is missing the reference M glyph")
+    for code in CHARACTERS:
+        advance = font.face.charWidths.get(code)
+        if advance is None or abs(advance - reference_advance) > 0.001:
+            raise ValueError("font must contain printable ASCII glyphs with equal advances")
+    registerFont(font)
+    return font
+
+
+def cell_geometry(font):
+    advance = font.face.charWidths[ord("M")] / 1000 * FONT_SIZE
+    leading = ascii_pdf.LEADING * FONT_SIZE
+    y_min, y_max = font.face.bbox[1], font.face.bbox[3]
+    baseline = leading / 2 - (y_min + y_max) / 2000 * FONT_SIZE
+    x_min, x_max = font.face.bbox[0], font.face.bbox[2]
+    left = max(0, -x_min / 1000 * FONT_SIZE)
+    right = max(0, x_max / 1000 * FONT_SIZE - advance)
+    padding = max(left, right, 2)
+    return advance, leading, baseline, padding
+
+
+def measure_glyphs(font):
+    advance, leading, baseline, padding = cell_geometry(font)
+    page_width = 2 * padding + CELLS_PER_ROW * advance
+    page_height = 2 * padding + CELL_ROWS * leading
+    pdf_stream = BytesIO()
+    pdf = canvas.Canvas(pdf_stream, pagesize=(page_width, page_height), pageCompression=0)
+    scale = DPI / 72
+
+    for code in CHARACTERS:
+        for row in range(CELL_ROWS):
+            text = pdf.beginText(padding, padding + baseline + row * leading)
+            text.setFont(FONT_NAME, FONT_SIZE)
+            text.textOut(chr(code) * CELLS_PER_ROW)
+            pdf.drawText(text)
+        pdf.showPage()
+    pdf.save()
+
+    result = []
+    with pymupdf.open(stream=pdf_stream.getvalue(), filetype="pdf") as document:
+        matrix = pymupdf.Matrix(scale, scale)
+        for code, page in zip(CHARACTERS, document):
+            pixmap = page.get_pixmap(matrix=matrix, colorspace=pymupdf.csRGB, alpha=False)
+            cell_left = round((padding + advance) * scale)
+            cell_right = round((padding + 2 * advance) * scale)
+            cell_top = round((padding + leading) * scale)
+            cell_bottom = round((padding + 2 * leading) * scale)
+            if cell_right > pixmap.width or cell_bottom > pixmap.height:
+                raise ValueError("rendered glyph cell exceeded the measurement page")
+            samples = memoryview(pixmap.samples)
+            total = 0
+            pixels = 0
+            for y in range(cell_top, cell_bottom):
+                start = (y * pixmap.width + cell_left) * pixmap.n
+                end = (y * pixmap.width + cell_right) * pixmap.n
+                row = samples[start:end]
+                total += sum(row)
+                pixels += len(row) // pixmap.n
+            if not pixels:
+                raise ValueError(f"empty rendered cell for character code {code}")
+            average_brightness = total / (pixels * pixmap.n * 255)
+            darkness = round((1 - average_brightness) * MAX_DARKNESS)
+            result.append((code, darkness))
+    return result
+
+
+def choose_balanced(entries, count=11):
+    ordered = sorted(entries, key=lambda entry: (entry[1], entry[0]))
+    minimum, maximum = ordered[0][1], ordered[-1][1]
+    selected = []
+    for index in range(count):
+        target = minimum + (maximum - minimum) * index / (count - 1)
+        candidate = min(
+            (entry for entry in ordered if entry not in selected),
+            key=lambda entry: (abs(entry[1] - target), entry[1], entry[0]),
+        )
+        selected.append(candidate)
+    return sorted(selected, key=lambda entry: (entry[1], entry[0]))
+
+
+def c_byte(value):
+    return f"0x{value:02x}"
+
+
+def write_header(path, entries, balanced):
+    lines = [
+        "/* Generated by measure_palette.py; do not edit by hand. */",
+        "#ifndef CHARACTER_PALETTE_H",
+        "#define CHARACTER_PALETTE_H",
+        "",
+        "#define CHARACTER_PALETTE_MAX_DARKNESS 1000000u",
+        "",
+        "typedef struct {",
+        "    unsigned char character;",
+        "    unsigned int darkness;",
+        "} CharacterPaletteEntry;",
+        "",
+        "static const CharacterPaletteEntry measuredPalette[] = {",
+    ]
+    lines.extend(f"    {{{c_byte(code)}, {darkness}u}}," for code, darkness in entries)
+    lines.extend(["};", "", "static const CharacterPaletteEntry balancedPalette[] = {"])
+    lines.extend(f"    {{{c_byte(code)}, {darkness}u}}," for code, darkness in balanced)
+    lines.extend(["};", "", "#endif", ""])
+    path.write_text("\n".join(lines), encoding="ascii")
+
+
+def font_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_profile(path, entries, balanced, font, font_path):
+    advance = font.face.charWidths[ord("M")] / 1000
+    balanced_codes = {code for code, _ in balanced}
+    digest = font_digest(font_path)
+    lines = [
+        "ASCIIART-PALETTE 1",
+        f"font_size {FONT_SIZE}",
+        f"dpi {DPI}",
+        f"font_sha256 {digest}",
+        f"advance {advance:.12g}",
+        f"leading {ascii_pdf.LEADING:.12g}",
+    ]
+    lines.extend(
+        f"{code} {darkness} {int(code in balanced_codes)}"
+        for code, darkness in entries
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def display_character(code):
+    if code == 32:
+        return "SPACE"
+    if code == 92:
+        return r"\ (backslash)"
+    if code == 9:
+        return "TAB"
+    return chr(code)
+
+
+def write_report(path, entries, balanced, font_path, font):
+    balanced_codes = {code for code, _ in balanced}
+    advance = font.face.charWidths[ord("M")] / 1000
+    lines = [
+        f"Measured monospaced ASCII palette: {font_path}",
+        f"Font size: {FONT_SIZE} pt; line spacing: {ascii_pdf.LEADING:g} em; rasterization: {DPI} DPI",
+        "Black glyphs on white background; average brightness covers the full fixed cell.",
+        "Darkness is 1 - normalized average brightness; values range from 0 (white) to 1 (black).",
+        f"Cell: {advance:.9g} em advance by {ascii_pdf.LEADING:g} em; baseline centers the font bounding box vertically.",
+        "Each glyph is rendered in a repeated 3x3 block; the center cell includes neighboring overhangs.",
+        "Sort order: increasing darkness, then increasing ASCII code.",
+        "",
+        "Rank  Char                 Code  Brightness  Darkness  Balanced",
+    ]
+    for rank, (code, darkness) in enumerate(entries, 1):
+        lines.append(
+            f"{rank:>4}  {display_character(code):<20}  {code:>4}  "
+            f"{(MAX_DARKNESS - darkness) / MAX_DARKNESS:>10.6f}  "
+            f"{darkness / MAX_DARKNESS:>8.6f}  "
+            f"{'*' if code in balanced_codes else ''}"
+        )
+    lines.append("")
+    lines.append("Balanced 11-character set (light to dark):")
+    lines.append("".join(chr(code) for code, _ in balanced))
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def main():
+    args = parse_args()
+    try:
+        font = load_font(args.font)
+        measured = measure_glyphs(font)
+        ordered = sorted(measured, key=lambda entry: (entry[1], entry[0]))
+        balanced = choose_balanced(ordered)
+        write_profile(args.profile, ordered, balanced, font, args.font)
+        if args.header:
+            write_header(args.header, ordered, balanced)
+        write_report(args.report, ordered, balanced, args.font, font)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

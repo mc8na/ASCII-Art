@@ -18,6 +18,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+ALTERNATE_FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf")
 
 
 class ScalingTests(unittest.TestCase):
@@ -98,6 +99,22 @@ class ScalingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.output.read_bytes(), b"+\n")
 
+    def test_palette_profile_controls_character_set_and_cell_ratio(self):
+        self.image_data([[0] * 8 for _ in range(8)])
+        profile = ROOT / "character_palette.profile"
+        result = self.convert("--palette", profile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 4)
+
+        modified_profile = Path(self.tmp.name) / "shorter-cell.profile"
+        data = profile.read_text(encoding="ascii").replace(
+            "advance 0.60205078125\n", "advance 0.3\n"
+        )
+        modified_profile.write_text(data, encoding="ascii")
+        result = self.convert("--palette", modified_profile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 2)
+
     def test_invalid_options_preserve_output(self):
         self.image_data([[0]])
         self.output.write_bytes(b"keep")
@@ -164,6 +181,41 @@ class PDFTests(unittest.TestCase):
                                  36 * 72 - 36 + 0.01)
             self.assertGreaterEqual(y - 0.374512 * size, 36 - 0.01)
             self.assertLessEqual(y + 1.028321 * size, 24 * 72 - 36 + 0.01)
+
+    @unittest.skipUnless(ALTERNATE_FONT.exists(), "requires an alternate monospaced TTF font")
+    def test_pdf_input_uses_matching_alternate_font_profile(self):
+        profile = Path(self.tmp.name) / "alternate.profile"
+        report = Path(self.tmp.name) / "alternate.txt"
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "measure_palette.py"),
+                "--font",
+                str(ALTERNATE_FONT),
+                "--profile",
+                str(profile),
+                "--report",
+                str(report),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        source = fitz.open()
+        source.new_page(width=144, height=144)
+        self.input = Path(self.tmp.name) / "source.pdf"
+        source.save(self.input)
+        source.close()
+
+        result = self.convert("--font", str(ALTERNATE_FONT), "--palette", str(profile),
+                              "--charset", "balanced")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.output.stat().st_size, 0)
+
+        mismatch = self.convert("--font", str(FONT), "--palette", str(profile))
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn(b"different font file", mismatch.stderr)
 
     def test_fit_warns_and_default_letter(self):
         self.input.write_text(("@" * 824 + "\n") * 375, encoding="ascii")
