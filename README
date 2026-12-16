@@ -1,16 +1,29 @@
-This program converts a binary P6 PPM image into an ASCII art text file.
-It reads the first image in the input and supports maximum sample values from
-1 to 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
-images are not supported. The output contains one character per pixel.
+This program converts P6 PPM, PNG, and JPEG images into ASCII art text.
+It detects the format from the input contents and reads the first image.
+By default the text grid is aspect-corrected for DejaVu Sans Mono with fixed
+line spacing. P6 supports maximum sample values from 1 to
+65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
+images are not supported.
 
-Build with GCC:
-gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c
+Build on a POSIX system with GCC and the libpng and libjpeg development
+packages (for example, libpng-dev and libjpeg-dev on Debian/Ubuntu):
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg
 
 Run:
-./ppm-ascii <input_ppm_file> <output_txt_file> <0/1>
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy]
+
+By default, each pixel starts as one 1x1 block. --block-size N averages NxN
+blocks first, reducing the number of columns to ceil(width/N); partial blocks
+at the right and bottom are retained. The averaged block rows are then area
+averaged vertically to approximately half as many rows to compensate for the
+reference font's character width and 1.2-em line spacing. Small or uneven
+images have unavoidable rounding differences. Averaging uses luminance before
+choosing a character. --legacy restores the previous one-character-per-pixel
+output exactly, without aspect correction; it cannot be combined with
+--block-size. Scripts relying on previous output should add --legacy.
 
 The mode argument must be exactly 0 or 1. Mode 0 uses the original brightness.
-Mode 1 linearly stretches the image's minimum and maximum luminance to the
+Mode 1 linearly stretches the original image's minimum and maximum luminance to the
 full range; a uniform-luminance image is unchanged. Both modes map darker
 pixels to denser characters. Mode 1 previously inverted the mapping instead.
 Both modes use exact integer brightness quantization; a small number of
@@ -18,6 +31,43 @@ mode-0 characters may differ from earlier versions at brightness boundaries.
 
 Example:
 ./ppm-ascii Ski.ppm art.txt 1
+./ppm-ascii photo.jpg art.txt 0
+./ppm-ascii photo.jpg art.txt 1 --block-size 2
+./ppm-ascii Ski.ppm original.txt 1 --legacy
+
+Printable PDF:
+
+Install Python 3, the dependencies in requirements.txt, and DejaVu Sans Mono
+(for example, the fonts-dejavu-core package on Debian/Ubuntu). Then run:
+
+python3 -m pip install -r requirements.txt
+python3 ascii_pdf.py art.txt art.pdf
+python3 ascii_pdf.py art.txt poster.pdf --page-size 24x36
+python3 ascii_pdf.py art.txt landscape.pdf --page-size A4 --landscape --margin 0.5
+
+The helper embeds DejaVu Sans Mono and uses 1.2-em fixed line spacing. Its
+default font path is /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
+use --font PATH if it is elsewhere. The input must be a nonempty rectangular
+grid of printable ASCII, with LF line endings. Spaces, including trailing
+spaces, count as characters. The helper uses one page without wrapping or
+truncation, centered inside 0.5-inch margins by default. Page sizes are Letter
+(default), A4, or WIDTHxHEIGHT in inches up to 200 inches per dimension;
+--landscape swaps width and height, and --margin specifies inches. Text is
+uniformly scaled to fit and a warning is emitted below 4 pt. More characters
+may therefore make a page unreadable; use a larger block size or print a
+larger page. For the intended proportions in a text viewer, use the same font,
+fixed line spacing, and disable wrapping. PDF preserves the layout and embedded
+font, and can be printed at its page size; enlarging it does not add detail.
+
+PNG supports grayscale, palette and RGB, with or without transparency,
+8/16-bit samples and interlacing (including low-bit-depth grayscale and
+palette). Alpha is composited over white per channel using
+(sample * alpha + max * (max - alpha) + max / 2) / max, rounded to the
+nearest integer. Only the PNG default image is rendered; animation is ignored.
+JPEG supports grayscale, color, progressive, and CMYK/YCCK where libjpeg
+supports them. Lossy JPEG encoding may change pixel values.
+EXIF orientation and embedded color profiles are ignored: pixels are rendered
+in stored orientation and sample space, without gamma correction.
 
 Input and output must not refer to the same file. Output symlinks are
 rejected. Regular output files are replaced atomically, retaining their
@@ -26,12 +76,23 @@ are written directly and cannot be replaced atomically. Atomic replacement
 requires write access to the output directory. Invalid input and I/O failures
 are reported with a nonzero exit status.
 
-Conversion uses bounded memory and temporary disk storage proportional to
-the number of pixels, in addition to the output file. Building requires a
-POSIX system; the repository does not include a prebuilt executable.
+PPM, non-interlaced PNG, and baseline JPEG use memory bounded by image width,
+and temporary disk storage proportional to the number of pixels, in addition
+to the output file. Interlaced PNG also uses a temporary raster on disk.
+Progressive and other multi-scan JPEGs may require memory proportional to the
+image size inside libjpeg. Allocation and temporary-storage failures are
+reported as errors. Input can be a FIFO; it is opened once and never rewound.
+The repository does not include a prebuilt executable.
 
-Run the tests with Python 3 and GCC:
+To add a format, implement a decoder that reads sequentially from the supplied
+stream, initializes image dimensions and maxValue, calls startImage and sends
+each RGB pixel to stagePixel in row order, then register it in the decoders
+table in readImage. The shared luminance and ASCII rendering need no changes.
+
+Run the tests with Python 3, GCC, DejaVu Sans Mono, and the test dependencies:
+python3 -m pip install -r requirements-test.txt
 python3 -B -m unittest discover -s tests -v
 
+PDF tests are skipped if pypdf or the reference font is unavailable.
 Some error-path tests require Linux, /dev/full, or RLIMIT_AS and are skipped
 when their requirements are unavailable.

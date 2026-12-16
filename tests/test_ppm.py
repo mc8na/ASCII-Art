@@ -33,6 +33,8 @@ class PPMCLITests(unittest.TestCase):
                 "-o",
                 str(cls.executable),
                 str(ROOT / "ppm.c"),
+                "-lpng",
+                "-ljpeg",
             ],
             check=True,
         )
@@ -45,7 +47,8 @@ class PPMCLITests(unittest.TestCase):
 
     def run_ppm(self, *args):
         return subprocess.run(
-            [str(self.executable), *(str(arg) for arg in args)],
+            [str(self.executable), *(str(arg) for arg in args),
+             *(["--legacy"] if len(args) == 3 else [])],
             capture_output=True,
             timeout=10,
         )
@@ -174,7 +177,7 @@ class PPMCLITests(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
 
         result = subprocess.run(
-            [str(self.executable), str(image), str(self.output), "0"],
+            [str(self.executable), str(image), str(self.output), "0", "--legacy"],
             capture_output=True,
             timeout=120,
             preexec_fn=limit_memory,
@@ -310,6 +313,7 @@ class PPMCLITests(unittest.TestCase):
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
                 str(ROOT / "tests" / "inject_output_error.c"),
+                "-lpng", "-ljpeg",
                 "-Wl,--wrap=rename", "-Wl,--wrap=fputc",
             ],
             check=True,
@@ -361,7 +365,7 @@ class PPMCLITests(unittest.TestCase):
             [
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
-                str(ROOT / "tests" / "inject_read_error.c"), "-Wl,--wrap=fopen",
+                str(ROOT / "tests" / "inject_read_error.c"), "-Wl,--wrap=fopen", "-lpng", "-ljpeg",
             ],
             check=True,
         )

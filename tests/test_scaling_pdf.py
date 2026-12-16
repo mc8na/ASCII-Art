@@ -1,0 +1,188 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+
+ROOT = Path(__file__).resolve().parents[1]
+FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+
+
+class ScalingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.build.cleanup)
+        cls.exe = Path(cls.build.name) / "converter"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg"],
+                       check=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.image = Path(self.tmp.name) / "image.ppm"
+        self.output = Path(self.tmp.name) / "out.txt"
+
+    def image_data(self, rows, maximum=255):
+        samples = b"".join(v.to_bytes(1 if maximum < 256 else 2, "big") * 3
+                           for row in rows for v in row)
+        self.image.write_bytes(f"P6\n{len(rows[0])} {len(rows)}\n{maximum}\n".encode() + samples)
+
+    def convert(self, *options, mode="0"):
+        return subprocess.run([str(self.exe), str(self.image), str(self.output), mode, *options],
+                              capture_output=True, timeout=30)
+
+    def test_default_and_legacy_dimensions(self):
+        self.image_data([[0] * 8 for _ in range(8)])
+        self.assertEqual(self.convert().returncode, 0)
+        self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 4)
+        self.assertEqual(self.convert("--legacy").returncode, 0)
+        self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 8)
+
+    def test_block_mean_and_partial_blocks(self):
+        self.image_data([[0, 255, 255], [0, 255, 255], [255, 255, 0]])
+        result = self.convert("--block-size", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Two block rows, equally weighted during vertical area resampling.
+        self.assertEqual(self.output.read_bytes(), b":+\n")
+
+    def test_uniform_white_survives_fractional_row_weights(self):
+        self.image_data([[255] * 3 for _ in range(5)])
+        self.assertEqual(self.convert().returncode, 0)
+        self.assertEqual(self.output.read_bytes(), b"```\n" * 3)
+
+    def test_fractional_vertical_area_averaging(self):
+        self.image_data([[0], [255], [0], [0], [255]])
+        self.assertEqual(self.convert().returncode, 0)
+        self.assertEqual(self.output.read_bytes(), b"x\nX\n|\n")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_scaled_fifo_input(self):
+        os.mkfifo(self.image)
+        def write_image():
+            with self.image.open("wb") as stream:
+                stream.write(b"P6\n4 4\n255\n" + b"\x00" * 48)
+        writer = threading.Thread(target=write_image, daemon=True)
+        writer.start()
+        result = self.convert("--block-size", "2")
+        writer.join(timeout=10)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@@\n")
+
+    def test_reduction_before_quantization_and_contrast(self):
+        self.image_data([[40, 140], [40, 140]])
+        for mode, expected in (("0", b"=\n"), ("1", b"+\n")):
+            result = self.convert("--block-size", "2", mode=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), expected)
+
+    def test_uniform_16_bit_and_large_block(self):
+        self.image_data([[32768] * 3 for _ in range(5)], maximum=65535)
+        for mode in ("0", "1"):
+            result = self.convert("--block-size", "999", mode=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), b"+\n")
+
+    def test_invalid_options_preserve_output(self):
+        self.image_data([[0]])
+        self.output.write_bytes(b"keep")
+        for args in (("--block-size", "0"), ("--block-size", "-1"),
+                     ("--block-size", "999999999999999999999999999999"),
+                     ("--block-size",), ("--legacy", "--block-size", "2"),
+                     ("--unknown",)):
+            with self.subTest(args=args):
+                result = self.convert(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"keep")
+
+
+@unittest.skipUnless(PdfReader is not None and FONT.exists(), "requires pypdf and DejaVu Sans Mono")
+class PDFTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.input = Path(self.tmp.name) / "art.txt"
+        self.output = Path(self.tmp.name) / "art.pdf"
+
+    def convert(self, *options):
+        return subprocess.run([sys.executable, str(ROOT / "ascii_pdf.py"),
+                               str(self.input), str(self.output), *options],
+                              capture_output=True, timeout=30)
+
+    def test_pdf_preserves_grid_font_and_page_bounds(self):
+        lines = ["@  x ", " `+  ", " xx @"]
+        self.input.write_text("\n".join(lines) + "\n", encoding="ascii")
+        result = self.convert("--page-size", "24x36", "--landscape")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pdf = PdfReader(self.output)
+        self.assertEqual(len(pdf.pages), 1)
+        page = pdf.pages[0]
+        self.assertEqual((float(page.mediabox.width), float(page.mediabox.height)),
+                         (36 * 72, 24 * 72))
+        captured = []
+        def visitor(text, cm, tm, font, size):
+            if text.strip():
+                captured.append((text.rstrip("\n"), tm[4], tm[5], size))
+        page.extract_text(visitor_text=visitor)
+        self.assertEqual([item[0] for item in captured], lines)
+        embedded = [entry.get_object() for entry in page["/Resources"]["/Font"].values()
+                    if "DejaVuSansMono" in str(entry.get_object().get("/BaseFont", ""))]
+        self.assertEqual(len(embedded), 1)
+        self.assertIn("/FontFile2", embedded[0]["/FontDescriptor"])
+        for _, x, y, size in captured:
+            self.assertGreaterEqual(x - 0.558594 * size, 36 - 0.01)
+            self.assertLessEqual(x + (len(lines[0]) * 1233 / 2048 + 0.12) * size,
+                                 36 * 72 - 36 + 0.01)
+            self.assertGreaterEqual(y - 0.374512 * size, 36 - 0.01)
+            self.assertLessEqual(y + 1.028321 * size, 24 * 72 - 36 + 0.01)
+
+    def test_fit_warns_and_default_letter(self):
+        self.input.write_text(("@" * 824 + "\n") * 375, encoding="ascii")
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Warning:", result.stderr)
+        pdf = PdfReader(self.output)
+        self.assertEqual(len(pdf.pages), 1)
+        self.assertEqual((float(pdf.pages[0].mediabox.width), float(pdf.pages[0].mediabox.height)),
+                         (612, 792))
+        self.assertEqual(pdf.pages[0].extract_text().splitlines(), ["@" * 824] * 375)
+
+    def test_invalid_input_and_output_leave_existing_file(self):
+        for data in (b"", b"aa\nb\n", b"a\t\n", b"\xff\n"):
+            with self.subTest(data=data):
+                self.input.write_bytes(data)
+                self.output.write_bytes(b"keep")
+                result = self.convert()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"keep")
+        self.input.write_bytes(b"abc\n")
+        for args in (("--page-size", "0x4"), ("--page-size", "201x5"),
+                     ("--margin", "5"), ("--font", "/no/such/font")):
+            with self.subTest(args=args):
+                result = self.convert(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"keep")
+
+    def test_refuses_alias_and_symlink(self):
+        self.input.write_text("abc\n", encoding="ascii")
+        self.output.symlink_to(self.input)
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.input.read_bytes(), b"abc\n")
+        self.output.unlink()
+        os.link(self.input, self.output)
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.input.read_bytes(), b"abc\n")
