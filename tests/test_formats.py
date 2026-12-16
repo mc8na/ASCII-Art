@@ -144,18 +144,23 @@ class FormatTests(unittest.TestCase):
                       for value in pixel[:3]] for pixel in samples]
         ppm = b"P6\n3 1\n65535\n" + b"".join(
             struct.pack(">H", value) for pixel in composite for value in pixel)
+        negative = b"P6\n3 1\n65535\n" + b"".join(
+            struct.pack(">H", 65535 - value) for pixel in composite for value in pixel)
         colors = self.directory / "colors.ppm"
-        results = []
-        for data in (ppm, image):
-            self.image.write_bytes(data)
-            result = subprocess.run(
-                [str(self.exe), str(self.image), str(self.output), "0", "--palette",
-                 str(ROOT / "character_palette.profile"), "--color-grid", str(colors)],
-                capture_output=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            results.append((self.output.read_bytes(), colors.read_bytes()))
-            colors.unlink()
-        self.assertEqual(results[0], results[1])
+        for tone in ("absolute", "palette-range"):
+            for inputs in (((ppm, False), (image, False)), ((negative, False), (image, True))):
+                results = []
+                for data, invert in inputs:
+                    self.image.write_bytes(data)
+                    result = subprocess.run(
+                        [str(self.exe), str(self.image), str(self.output), "0", "--palette",
+                         str(ROOT / "character_palette.profile"), "--color-grid", str(colors),
+                         "--tone-map", tone, *(["--invert"] if invert else [])],
+                        capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    results.append((self.output.read_bytes(), colors.read_bytes()))
+                    colors.unlink()
+                self.assertEqual(results[0], results[1])
 
     def test_jpeg_baseline_progressive_and_cmyk(self):
         for kind in ("gray", "rgb", "cmyk"):

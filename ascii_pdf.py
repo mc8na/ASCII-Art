@@ -475,11 +475,11 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
         raise ValueError("target font size must be greater than 0 and at most 1000 pt")
     if block_size is not None and block_size <= 0:
         raise ValueError("block size must be positive")
-    if color_aware and (tone_map is not None or contrast != "0" or invert):
-        raise ValueError("--color-aware cannot be combined with --tone-map, --contrast 1, or --invert")
+    if color_aware and contrast != "0":
+        raise ValueError("--color-aware cannot be combined with --contrast 1")
     if tone_map is not None and tone_map not in ("absolute", "palette-range"):
         raise ValueError("tone map must be absolute or palette-range")
-    if tone_map is None and not color_aware:
+    if tone_map is None:
         tone_map = "palette-range"
 
     _, font = load_pdf_backend(font_path)
@@ -641,7 +641,7 @@ def main():
     parser.add_argument("--contrast", choices=("0", "1"), default="0",
                         help="contrast mode for raster input (default: 0; palette-range already stretches contrast)")
     parser.add_argument("--invert", action="store_true",
-                        help="reverse character brightness for image or PDF input")
+                        help="convert the negative of image or PDF input")
     parser.add_argument("--block-size", type=int,
                         help="pixel averaging block (image default: 1, or auto-fit with --font-size; PDF default: about 120 columns)")
     parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
@@ -652,7 +652,7 @@ def main():
     parser.add_argument("--font-size", type=float,
                         help="image mode: target font size in points (default: fit the grid to the page)")
     parser.add_argument("--tone-map", choices=("palette-range", "absolute"),
-                        help="image mode: map image tones to the palette range (default) or match absolute darkness")
+                        help="image mode: map tones into the palette range (default) or match absolute colors/brightness")
     parser.add_argument("--leading-em", type=float,
                         help="image mode: override font-derived line spacing in em")
     parser.add_argument("--text-output", type=Path,
@@ -674,8 +674,8 @@ def main():
             parser.error("--charset and --characters cannot be combined")
         if args.color_aware and not args.image:
             parser.error("--color-aware requires --image")
-        if args.color_aware and (args.tone_map is not None or args.contrast != "0" or args.invert):
-            parser.error("--color-aware cannot be combined with --tone-map, --contrast 1, or --invert")
+        if args.color_aware and args.contrast != "0":
+            parser.error("--color-aware cannot be combined with --contrast 1")
         if args.image:
             if is_pdf:
                 parser.error("--image cannot be used with PDF input")

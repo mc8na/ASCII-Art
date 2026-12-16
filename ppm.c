@@ -36,6 +36,7 @@ typedef struct {
     FILE *luminance;
     FILE *rgb;
     bool colorAware;
+    bool invert;
 } Image;
 
 typedef struct {
@@ -151,6 +152,11 @@ static bool startImage(Image *img)
 
 static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
 {
+    if (img->invert) {
+        r = (uint32_t)img->maxValue - r;
+        g = (uint32_t)img->maxValue - g;
+        b = (uint32_t)img->maxValue - b;
+    }
     uint32_t luminance = 299u * r + 587u * g + 114u * b;
     if (luminance < img->minLuminance)
         img->minLuminance = luminance;
@@ -639,8 +645,7 @@ static unsigned char selectCharacter(uint32_t luminance, const ToneMapping *tone
 
 static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
                               const ToneMapping *tone, bool legacyPalette,
-                              const CharacterPaletteEntry *palette, size_t paletteCount,
-                              const unsigned char *inverted)
+                              const CharacterPaletteEntry *palette, size_t paletteCount)
 {
     for (size_t y = 0; y < img->height; ++y) {
         for (size_t x = 0; x < img->width; ++x) {
@@ -657,8 +662,6 @@ static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
             } else {
                 character = selectCharacter(luminance, tone, palette, paletteCount);
             }
-            if (inverted)
-                character = inverted[character];
             if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 return false;
@@ -798,8 +801,7 @@ static unsigned char selectColorCharacter(const long double *target,
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                               const ToneMapping *tone, size_t block, bool legacyPalette,
                               const CharacterPaletteEntry *palette, size_t paletteCount,
-                              long double rowRatio, const unsigned char *inverted,
-                              FILE *colors)
+                              long double rowRatio, FILE *colors, bool paletteRange)
 {
     size_t columns, rows;
     if (!scaledDimensions(img->width, img->height, block, rowRatio, &columns, &rows)) {
@@ -826,6 +828,14 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
 
     size_t nextRow = 0;
     bool success = false;
+    long double colorCoverage = 1;
+    if (colors && paletteRange) {
+        uint32_t darkest = 0;
+        for (size_t index = 0; index < paletteCount; ++index)
+            if (palette[index].darkness > darkest)
+                darkest = palette[index].darkness;
+        colorCoverage = (long double)darkest / CHARACTER_PALETTE_MAX_DARKNESS;
+    }
     if (colors && fprintf(colors, "P6\n%zu %zu\n65535\n", columns, rows) < 0)
         goto done;
     for (size_t y = 0; y < rows; ++y) {
@@ -867,8 +877,11 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                 long double target[3];
                 uint16_t ink[3];
                 unsigned char bytes[6];
-                for (size_t channel = 0; channel < 3; ++channel)
+                for (size_t channel = 0; channel < 3; ++channel) {
                     target[channel] = colorResult[3 * x + channel] / (end - start);
+                    if (paletteRange)
+                        target[channel] = 1 - colorCoverage * (1 - target[channel]);
+                }
                 character = selectColorCharacter(target, palette, paletteCount, ink);
                 for (size_t channel = 0; channel < 3; ++channel) {
                     bytes[2 * channel] = (unsigned char)(ink[channel] >> 8);
@@ -891,8 +904,6 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                                (tone->high - tone->low) + 0.5L);
                 character = selectMeasuredCharacter(darkness, palette, paletteCount);
             }
-            if (inverted)
-                character = inverted[character];
             if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 goto done;
@@ -915,7 +926,7 @@ done:
 static bool writeImage(const char *filename, Image *img, bool contrast, bool paletteRange,
                        bool legacy, size_t block, bool legacyPalette,
                        const CharacterPaletteEntry *palette, size_t paletteCount,
-                       long double rowRatio, const unsigned char *inverted, FILE *colors)
+                       long double rowRatio, FILE *colors)
 {
     struct stat outputStat;
     bool exists = lstat(filename, &outputStat) == 0;
@@ -1003,9 +1014,9 @@ static bool writeImage(const char *filename, Image *img, bool contrast, bool pal
 
     ToneMapping tone = toneMapping(img, contrast, paletteRange, palette, paletteCount);
     success = legacy ? writeLegacyPixels(fp, filename, img, &tone, legacyPalette,
-                                         palette, paletteCount, inverted) :
+                                         palette, paletteCount) :
                        writeScaledPixels(fp, filename, img, &tone, block, legacyPalette,
-                                         palette, paletteCount, rowRatio, inverted, colors);
+                                         palette, paletteCount, rowRatio, colors, paletteRange);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -1234,34 +1245,6 @@ static bool buildPalette(const char *preset, const char *customCharacters,
     return false;
 }
 
-static void buildInvertedPalette(bool legacyPalette, const CharacterPaletteEntry *palette,
-                                 size_t paletteCount, unsigned char *inverted)
-{
-    unsigned char characters[PRINTABLE_ASCII_COUNT];
-    if (legacyPalette) {
-        paletteCount = sizeof(legacyCharacters) - 1;
-        memcpy(characters, legacyCharacters, paletteCount);
-    } else {
-        CharacterPaletteEntry sorted[PRINTABLE_ASCII_COUNT];
-        for (size_t i = 0; i < paletteCount; ++i) {
-            CharacterPaletteEntry entry = palette[i];
-            size_t position = i;
-            while (position > 0 &&
-                   (sorted[position - 1].darkness > entry.darkness ||
-                    (sorted[position - 1].darkness == entry.darkness &&
-                     sorted[position - 1].character > entry.character))) {
-                sorted[position] = sorted[position - 1];
-                --position;
-            }
-            sorted[position] = entry;
-        }
-        for (size_t i = 0; i < paletteCount; ++i)
-            characters[i] = sorted[i].character;
-    }
-    for (size_t i = 0; i < paletteCount; ++i)
-        inverted[characters[i]] = characters[paletteCount - 1 - i];
-}
-
 static bool parsePositiveSize(const char *text, size_t *value)
 {
     char *end;
@@ -1396,9 +1379,9 @@ int main(int argc, char *argv[])
         fprintf(stderr, "--charset and --characters cannot be combined\n");
         return 1;
     }
-    if (colorFilename && (!paletteSpecified || legacy || invert || toneSpecified ||
+    if (colorFilename && (!paletteSpecified || legacy ||
                           argv[3][0] != '0' || strcmp(colorFilename, argv[2]) == 0)) {
-        fprintf(stderr, "--color-grid requires a palette and unmodified image tones\n");
+        fprintf(stderr, "--color-grid requires a palette and no contrast stretching\n");
         return 1;
     }
 
@@ -1434,11 +1417,7 @@ int main(int argc, char *argv[])
                       &paletteCount, customPalette))
         return 1;
 
-    unsigned char inverted[128];
-    if (invert)
-        buildInvertedPalette(legacyPalette, palette, paletteCount, inverted);
-
-    Image img = {.colorAware = colorFilename != NULL};
+    Image img = {.colorAware = colorFilename != NULL, .invert = invert};
     bool success = readImage(argv[1], &img);
     FILE *colors = NULL;
     bool colorCreated = false;
@@ -1459,8 +1438,7 @@ int main(int argc, char *argv[])
     }
     if (success)
         success = writeImage(argv[2], &img, argv[3][0] == '1', paletteRange, legacy, block,
-                             legacyPalette, palette, paletteCount, rowRatio,
-                             invert ? inverted : NULL, colors);
+                             legacyPalette, palette, paletteCount, rowRatio, colors);
     if (colors && fclose(colors) != 0) {
         fprintf(stderr, "Error closing color grid '%s'\n", colorFilename);
         success = false;

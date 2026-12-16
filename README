@@ -23,27 +23,31 @@ choosing a character. --legacy restores the previous one-character-per-pixel
 output exactly, without aspect correction; it cannot be combined with
 --block-size. Scripts relying on previous output should add --legacy.
 
-The mode argument must be exactly 0 or 1. Mode 0 uses the original brightness.
-Mode 1 linearly stretches the original image's minimum and maximum luminance to the
+The mode argument must be exactly 0 or 1. Mode 0 uses the input brightness.
+Mode 1 linearly stretches the input image's minimum and maximum luminance to the
 full range; a uniform-luminance image is unchanged. Both modes map darker
 pixels to denser characters. Mode 1 previously inverted the mapping instead.
 Both modes use exact integer brightness quantization; a small number of
 mode-0 characters may differ from earlier versions at brightness boundaries.
 The standalone converter defaults to `--tone-map absolute`, preserving its
-original mapping. `--tone-map palette-range` instead maps the original image's
+original mapping. `--tone-map palette-range` instead maps the input image's
 minimum and maximum luminance to the selected palette's darkest and lightest
 measured glyphs. It includes contrast stretching, so the 0/1 mode makes no
 difference for nonuniform images. Uniform images use absolute matching.
 With `--charset legacy`, palette-range uses the legacy characters but selects
 them by measured glyph darkness rather than the legacy fixed thresholds.
 
-`--invert` reverses the selected character palette after normal brightness
-mapping: each glyph is replaced by the one at the opposite end of the palette.
-Measured glyphs are ranked by darkness, with character code breaking ties.
-This reverses light and dark without changing contrast or quantization
-boundaries; it is not the same as inverting image brightness before matching
-unevenly spaced glyphs. A single-character palette is unchanged. The legacy
-palette's lightest character is a backtick, not a space.
+`--invert` converts a negative of the input image: each decoded RGB channel is
+subtracted from its maximum, after transparency is composited over white.
+Inversion happens before averaging, contrast stretching, tone mapping, and
+glyph selection. With monochrome output this inverts luminance; with color-aware
+output it also produces complementary colors. The result approximates a negative
+of the source, not a negative of the rendered PDF: glyph coverage and white gaps
+limit dark tones, and the page and margins remain white. A single-character
+palette still uses that character, though color-aware ink may change.
+Previously `--invert` reversed selected glyphs after matching, so existing
+commands using it can produce different output. The legacy palette's lightest
+character is a backtick, not a space.
 
 Character palettes:
 
@@ -155,9 +159,9 @@ font, and can be printed at its page size; enlarging it does not add detail.
 For PDF input, the helper renders every source page at 150 DPI by default,
 converts each page to ASCII using the adjacent ppm-ascii executable, and writes
 all pages to one output PDF while preserving each page's size and orientation.
-Use `--invert` with image or PDF input to reverse the selected glyph palette.
-It is not supported for existing ASCII text input, whose source palette is
-not recorded.
+Use `--invert` with image or PDF input to convert a negative of the source.
+It is not supported for existing ASCII text input, whose source image is not
+available.
 When using a non-default font for PDF input, pass a profile measured with that
 exact font; `--charset` and `--characters` select its measured symbols.
 The default block size targets about 120 ASCII columns per page; use --dpi,
@@ -189,19 +193,30 @@ python3 ascii_pdf.py photo.png reduced.pdf --image --block-size 2
 For color-aware ASCII art on white, use:
 
 python3 ascii_pdf.py photo.png colored.pdf --image --color-aware --block-size 2
+python3 ascii_pdf.py photo.png color-negative.pdf --image --color-aware --invert
 
-This mode averages original RGB samples over the same image regions used for
+This mode averages RGB samples over the same image regions used for
 the character grid, then jointly selects each glyph and its ink color using
 the measured glyph coverage. It favors the source brightness when several
 choices have nearly equal color error. The selected character set still
-applies. Colors are approximations: white gaps between glyph strokes limit
+applies. By default, `--tone-map palette-range` compresses each normalized RGB
+component toward white before matching: a component `v` becomes
+`1 - coverage * (1 - v)`, where coverage is the selected palette's darkest
+measured glyph. This applies to uniform images too and preserves relative
+color differences, but the result is lighter and less saturated than the input.
+It does not stretch the image's minimum and maximum luminance as monochrome
+palette-range does. With `--invert`, the source is inverted first.
+
+Use `--tone-map absolute` for the previous color-aware behavior, which matches
+the input colors directly but can map dark or saturated colors to the same
+black ink. Colors are approximations: white gaps between glyph strokes limit
 how closely dark or saturated image regions can be reproduced. Measurement
 assumes a repeated glyph and cannot perfectly predict neighboring glyphs or
 all PDF viewers and printers. Embedded color profiles are not applied.
 
-`--color-aware` requires `--image` and cannot be combined with `--tone-map`,
-`--contrast 1`, or `--invert`; it matches the original colors instead of
-altering their tones. The PDF contains colored, selectable text. The usual
+`--color-aware` requires `--image` and cannot be combined with `--contrast 1`.
+It matches the input colors, or their negatives with `--invert`, using the
+selected tone map. The PDF contains colored, selectable text. The usual
 text grid and palette profile are still written, but do not store colors:
 re-rendering them produces a monochrome PDF.
 
@@ -214,7 +229,7 @@ The palette measurement supports sizes up to 1000 pt and has finite raster
 limits. If a cell is too small to measure, increase `--dpi`, use a larger
 page, or increase the block size. For an oversized measurement, reduce
 `--dpi` or use a smaller page, larger margins, or an explicit `--font-size`.
-By default, image mode maps the original image's brightness range to the
+By default, monochrome image mode maps the input image's brightness range to the
 selected palette's measured darkness range. The brightest pixels map to its
 lightest glyph (usually a space), and the darkest to its darkest glyph;
 averaging can soften extremes. This preserves relative detail rather than
@@ -222,7 +237,7 @@ absolute brightness and includes the effect of `--contrast 1`. A uniform image
 uses absolute matching because it has no brightness range. Use
 `--tone-map absolute` to restore the previous absolute-darkness matching;
 `--contrast 1` then stretches brightness to the full black-to-white range as
-before. Text-to-PDF and PDF-to-PDF behavior is unchanged.
+before. Text-to-PDF and PDF-to-PDF tone-mapping behavior is unchanged.
 The emitted profile records the actual final point size and rasterizer
 versions. Re-render the `.txt` at the matched size and spacing with:
 

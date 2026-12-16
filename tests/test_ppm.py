@@ -54,15 +54,15 @@ class PPMCLITests(unittest.TestCase):
             timeout=10,
         )
 
-    def test_mode_zero_sample_matches_existing_output(self):
-        result = self.run_ppm(ROOT / "Ski.ppm", self.output, "0")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), (ROOT / "Ski.txt").read_bytes())
-
-    def test_mode_one_sample_matches_contrast_output(self):
-        result = self.run_ppm(ROOT / "Ski.ppm", self.output, "1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), (ROOT / "Ski_contrast.txt").read_bytes())
+    def test_grayscale_mapping_with_and_without_contrast(self):
+        image = self.directory / "sample.ppm"
+        image.write_bytes(b"P6\n4 1\n255\n" + bytes([40] * 3 + [90] * 3 +
+                                                   [140] * 3 + [200] * 3))
+        for mode, expected in (("0", b"#=+:\n"), ("1", b"@=|`\n")):
+            with self.subTest(mode=mode):
+                result = self.run_ppm(image, self.output, mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), expected)
 
     def test_mode_zero_grayscale_mapping(self):
         image = self.directory / "gray.ppm"
@@ -176,21 +176,32 @@ class PPMCLITests(unittest.TestCase):
                 self.assertEqual(stretched.returncode, 0, stretched.stderr)
                 self.assertEqual(self.output.read_bytes(), b"@+`\n")
 
-    def test_invert_reverses_selected_legacy_characters_after_contrast(self):
+    def test_invert_matches_complemented_source(self):
         image = self.directory / "invert.ppm"
-        image.write_bytes(b"P6\n3 2\n255\n" + bytes([40] * 3 + [90] * 3 + [140] * 3) * 2)
-        for geometry in (("--legacy",), ("--block-size", "1")):
-            for mode in ("0", "1"):
-                with self.subTest(geometry=geometry, mode=mode):
-                    normal = self.run_ppm(image, self.output, mode, *geometry)
-                    self.assertEqual(normal.returncode, 0, normal.stderr)
-                    original = self.output.read_bytes()
-                    result = self.run_ppm(image, self.output, mode, *geometry, "--invert")
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(
-                        self.output.read_bytes(),
-                        original.translate(bytes.maketrans(b"`.-:|+x=X#@", b"@#X=x+|:-.`"))
-                    )
+        negative = self.directory / "negative.ppm"
+        values = (0, 25, 26, 40, 90, 127, 128, 140, 200, 230, 249, 250, 254, 255, 17)
+        for maximum in (255, 65535):
+            width = 1 if maximum == 255 else 2
+            samples = [component * (maximum // 255)
+                       for value in values for component in (value, 255 - value, value // 2)]
+            header = f"P6\n5 3\n{maximum}\n".encode()
+            image.write_bytes(header + b"".join(value.to_bytes(width, "big") for value in samples))
+            negative.write_bytes(header + b"".join((maximum - value).to_bytes(width, "big")
+                                                    for value in samples))
+            for geometry in (("--legacy",), ("--block-size", "2")):
+                for mode in ("0", "1"):
+                    for palette in (("--charset", "legacy"), ("--charset", "measured"),
+                                    ("--charset", "balanced"), ("--characters", " .@")):
+                        for tone in ("absolute", "palette-range"):
+                            with self.subTest(maximum=maximum, geometry=geometry, mode=mode,
+                                              palette=palette, tone=tone):
+                                options = (*geometry, *palette, "--tone-map", tone)
+                                result = self.run_ppm(negative, self.output, mode, *options)
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                expected = self.output.read_bytes()
+                                result = self.run_ppm(image, self.output, mode, *options, "--invert")
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                self.assertEqual(self.output.read_bytes(), expected)
 
     def test_invert_measured_custom_and_uniform_palettes(self):
         image = self.directory / "invert-measured.ppm"
@@ -221,7 +232,7 @@ class PPMCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"xx\n")
 
-    def test_invert_profile_ranks_by_darkness_despite_unordered_entries_and_ties(self):
+    def test_invert_profile_matches_complement_with_unordered_entries_and_ties(self):
         image = self.directory / "profile-invert.ppm"
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([0] * 3 + [255] * 3))
         profile = self.directory / "unordered.profile"
@@ -234,9 +245,11 @@ class PPMCLITests(unittest.TestCase):
         result = self.run_ppm(image, self.output, "0", "--legacy",
                               "--palette", profile, "--invert")
         self.assertEqual(result.returncode, 0, result.stderr)
-        ordered = sorted(entries, key=lambda entry: (int(entry[1]), int(entry[0])))
-        expected = bytes((int(ordered[0][0]), int(ordered[-2][0]))) + b"\n"
-        self.assertEqual(self.output.read_bytes(), expected)
+        actual = self.output.read_bytes()
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([255] * 3 + [0] * 3))
+        result = self.run_ppm(image, self.output, "0", "--legacy", "--palette", profile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actual, self.output.read_bytes())
 
     def test_contrast_stretches_luminance_not_individual_channels(self):
         image = self.directory / "color-contrast.ppm"

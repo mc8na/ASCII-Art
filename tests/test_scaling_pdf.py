@@ -123,55 +123,119 @@ class ScalingTests(unittest.TestCase):
     def test_color_grid_normalizes_16_bit_samples(self):
         colors = Path(self.tmp.name) / "colors.ppm"
         profile = ROOT / "character_palette.profile"
-        results = []
-        for maximum in (255, 65535):
-            sample = maximum // 3
-            data = b"".join(value.to_bytes(1 if maximum == 255 else 2, "big")
-                            for value in (maximum, sample, 0))
-            self.image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + data)
-            result = self.convert("--palette", profile, "--characters", "@",
-                                  "--color-grid", colors)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            results.append(colors.read_bytes())
-            colors.unlink()
-        self.assertEqual(results[0], results[1])
+        for tone in ("absolute", "palette-range"):
+            results = []
+            for maximum in (255, 65535):
+                sample = maximum // 3
+                data = b"".join(value.to_bytes(1 if maximum == 255 else 2, "big")
+                                for value in (maximum, sample, 0))
+                self.image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + data)
+                result = self.convert("--palette", profile, "--characters", "@",
+                                      "--color-grid", colors, "--tone-map", tone)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                results.append(colors.read_bytes())
+                colors.unlink()
+            self.assertEqual(results[0], results[1])
+
+    def test_inverted_color_grid_matches_complemented_source(self):
+        samples = bytes((0, 0, 0, 255, 255, 255, 255, 0, 0,
+                         0, 255, 0, 0, 0, 255, 128, 64, 200,
+                         31, 82, 244, 120, 120, 120, 240, 190, 160,
+                         255, 0, 255, 0, 255, 255, 255, 255, 0,
+                         17, 100, 230, 12, 34, 56, 254, 253, 252))
+        header = b"P6\n3 5\n255\n"
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        for block in ("1", "2"):
+            for characters in (" .@8", "@"):
+                for tone in ("absolute", "palette-range"):
+                    with self.subTest(block=block, characters=characters, tone=tone):
+                        options = ("--block-size", block, "--palette", profile,
+                                   "--characters", characters, "--color-grid", colors,
+                                   "--tone-map", tone)
+                        self.image.write_bytes(header + bytes(255 - value for value in samples))
+                        result = self.convert(*options)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        expected = self.output.read_bytes(), colors.read_bytes()
+                        colors.unlink()
+                        self.image.write_bytes(header + samples)
+                        result = self.convert(*options, "--invert")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual((self.output.read_bytes(), colors.read_bytes()), expected)
+                        colors.unlink()
+
+    def test_color_grid_palette_range_preserves_negative_ink(self):
+        self.image.write_bytes(b"P6\n1 1\n255\n" + bytes((244, 149, 89)))
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        for character in ("@", "."):
+            with self.subTest(character=character):
+                options = ("--palette", profile, "--characters", character, "--color-grid", colors,
+                           "--invert")
+                result = self.convert(*options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(colors.read_bytes(), b"P6\n1 1\n65535\n" + bytes(6))
+                colors.unlink()
+                result = self.convert(*options, "--tone-map", "palette-range")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ink = [int.from_bytes(colors.read_bytes()[-6:][offset:offset + 2], "big")
+                       for offset in (0, 2, 4)]
+                self.assertEqual(ink, [11 * 257, 106 * 257, 166 * 257])
+                self.assertEqual(self.output.read_text(encoding="ascii"), character + "\n")
+                colors.unlink()
 
     def test_color_grid_joint_matching_against_reference(self):
         pixels = [(255, 255, 255), (230, 230, 230), (128, 128, 128),
-                  (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255), (240, 190, 160)]
-        self.image.write_bytes(b"P6\n8 1\n255\n" + bytes(value for pixel in pixels for value in pixel))
+                  (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255), (240, 190, 160),
+                  (11, 106, 166)]
+        self.image.write_bytes(b"P6\n9 1\n255\n" + bytes(value for pixel in pixels for value in pixel))
         colors = Path(self.tmp.name) / "colors.ppm"
         profile = ROOT / "character_palette.profile"
-        result = self.convert("--palette", profile, "--characters", " .@8",
-                              "--color-grid", colors)
-        self.assertEqual(result.returncode, 0, result.stderr)
         entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
         palette = [(chr(int(code)), int(darkness)) for code, darkness, _ in entries
                    if chr(int(code)) in " .@8"]
-        expected_characters = []
-        expected_colors = []
-        for pixel in pixels:
-            target = [component / 255 for component in pixel]
-            candidates = []
-            for character, darkness in palette:
-                coverage = darkness / 1_000_000
-                ink = [int(max(0, min(1, 1 - (1 - component) / coverage)) * 65535 + 0.5)
-                       if coverage else 0 for component in target]
-                error = math.sqrt(sum((1 - coverage + coverage * value / 65535 - component) ** 2
-                                      for value, component in zip(ink, target)) / 3)
-                candidates.append((character, darkness, ink, error))
-            minimum = min(candidate[3] for candidate in candidates)
-            target_darkness = (1 - sum(weight * component for weight, component in
-                                       zip((0.299, 0.587, 0.114), target))) * 1_000_000
-            selected = min((candidate for candidate in candidates if candidate[3] <= minimum + 1/255),
-                           key=lambda candidate: (abs(candidate[1] - target_darkness),
-                                                  candidate[1], ord(candidate[0])))
-            expected_characters.append(selected[0])
-            expected_colors.extend(selected[2])
-        self.assertEqual(self.output.read_text(encoding="ascii"), "".join(expected_characters) + "\n")
-        data = colors.read_bytes().removeprefix(b"P6\n8 1\n65535\n")
-        actual = [int.from_bytes(data[index:index + 2], "big") for index in range(0, len(data), 2)]
-        self.assertEqual(actual, expected_colors)
+        for tone in ("absolute", "palette-range"):
+            with self.subTest(tone=tone):
+                result = self.convert("--palette", profile, "--characters", " .@8",
+                                      "--color-grid", colors, "--tone-map", tone)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected_characters = []
+                expected_colors = []
+                for pixel in pixels:
+                    target = [component / 255 for component in pixel]
+                    if tone == "palette-range":
+                        maximum = max(darkness for _, darkness in palette) / 1_000_000
+                        target = [1 - maximum * (1 - component) for component in target]
+                    candidates = []
+                    for character, darkness in palette:
+                        coverage = darkness / 1_000_000
+                        ink = [int(max(0, min(1, 1 - (1 - component) / coverage)) * 65535 + 0.5)
+                               if coverage else 0 for component in target]
+                        error = math.sqrt(sum((1 - coverage + coverage * value / 65535 - component) ** 2
+                                              for value, component in zip(ink, target)) / 3)
+                        candidates.append((character, darkness, ink, error))
+                    minimum = min(candidate[3] for candidate in candidates)
+                    target_darkness = (1 - sum(weight * component for weight, component in
+                                               zip((0.299, 0.587, 0.114), target))) * 1_000_000
+                    selected = min((candidate for candidate in candidates if candidate[3] <= minimum + 1/255),
+                                   key=lambda candidate: (abs(candidate[1] - target_darkness),
+                                                          candidate[1], ord(candidate[0])))
+                    expected_characters.append(selected[0])
+                    expected_colors.extend(selected[2])
+                self.assertEqual(self.output.read_text(encoding="ascii"), "".join(expected_characters) + "\n")
+                data = colors.read_bytes().removeprefix(b"P6\n9 1\n65535\n")
+                actual = [int.from_bytes(data[index:index + 2], "big") for index in range(0, len(data), 2)]
+                self.assertEqual(actual, expected_colors)
+                colors.unlink()
+
+    def test_color_grid_palette_range_with_space_only(self):
+        self.image.write_bytes(b"P6\n2 1\n255\n" + bytes((0, 0, 0, 11, 106, 166)))
+        colors = Path(self.tmp.name) / "colors.ppm"
+        result = self.convert("--palette", ROOT / "character_palette.profile", "--characters", " ",
+                              "--color-grid", colors, "--tone-map", "palette-range")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"  \n")
+        self.assertEqual(colors.read_bytes(), b"P6\n2 1\n65535\n" + bytes(12))
 
     def test_color_grid_respects_preset_character_sets(self):
         self.image.write_bytes(b"P6\n3 1\n255\n" + bytes((255, 0, 0, 128, 128, 128, 255, 255, 255)))
@@ -193,7 +257,6 @@ class ScalingTests(unittest.TestCase):
         colors.write_bytes(b"keep")
         profile = ROOT / "character_palette.profile"
         for options in (("--color-grid", colors),
-                        ("--palette", profile, "--color-grid", colors, "--invert"),
                         ("--palette", profile, "--color-grid", colors),
                         ("--palette", profile, "--color-grid", self.output)):
             with self.subTest(options=options):
@@ -316,6 +379,50 @@ class PDFTests(unittest.TestCase):
             self.assertTrue(any(samples[index] < 100 and samples[index + 1] < 100 and
                                 samples[index + 2] > 200 for index in range(0, len(samples), 3)))
 
+    def test_color_aware_invert_pdf_matches_complemented_source(self):
+        self.input = Path(self.tmp.name) / "colors.ppm"
+        row = bytes([255, 0, 0] * 2 + [255, 255, 255] + [0, 0, 255] * 2)
+        header = b"P6\n5 4\n255\n"
+        options = ("--image", "--color-aware", "--converter", str(self.converter),
+                   "--characters", " @", "--block-size", "1", "--font-size", "60")
+
+        def output_data():
+            rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+            with fitz.open(self.output) as document:
+                spans = [(span["text"], span["color"]) for block in document[0].get_text("dict")["blocks"]
+                         if "lines" in block for line in block["lines"] for span in line["spans"]]
+            return rows, spans
+
+        self.input.write_bytes(header + bytes(255 - value for value in row) * 4)
+        result = self.convert(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = output_data()
+        self.input.write_bytes(header + row * 4)
+        result = self.convert(*options, "--invert")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output_data(), expected)
+        self.assertEqual({color for text, color in expected[1] if text.strip()},
+                         {0x00ffff, 0xffff00, 0x000000})
+        self.assertEqual(PdfReader(self.output).pages[0].extract_text().splitlines(), expected[0])
+
+    def test_color_aware_range_default_preserves_dark_negative_colors(self):
+        self.input = Path(self.tmp.name) / "colors.ppm"
+        row = bytes((244, 149, 89, 196, 119, 72))
+        self.input.write_bytes(b"P6\n2 2\n255\n" + row * 2)
+        options = ("--image", "--color-aware", "--invert", "--converter", str(self.converter),
+                   "--characters", "@", "--block-size", "1", "--font-size", "60")
+        results = []
+        for tone in ((), ("--tone-map", "palette-range"), ("--tone-map", "absolute")):
+            result = self.convert(*options, *tone)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with fitz.open(self.output) as document:
+                spans = [span for block in document[0].get_text("dict")["blocks"] if "lines" in block
+                         for line in block["lines"] for span in line["spans"]]
+                results.append([(span["text"], span["color"]) for span in spans])
+        self.assertEqual(results[0], results[1])
+        self.assertEqual({color for _, color in results[0]}, {0x0b6aa6, 0x3b88b7})
+        self.assertEqual({color for _, color in results[2]}, {0x000000})
+
     def test_color_grid_validation_rejects_bad_data(self):
         from ascii_pdf import read_color_grid
 
@@ -353,8 +460,7 @@ class PDFTests(unittest.TestCase):
     def test_color_aware_rejects_incompatible_options_without_outputs(self):
         self.input = Path(self.tmp.name) / "input.ppm"
         self.write_black_ppm(self.input, 2, 2)
-        for option in (("--tone-map", "absolute"), ("--tone-map", "palette-range"),
-                       ("--contrast", "1"), ("--invert",)):
+        for option in (("--contrast", "1"),):
             with self.subTest(option=option):
                 result = self.convert("--image", "--color-aware", *option)
                 self.assertNotEqual(result.returncode, 0)
@@ -584,7 +690,21 @@ class PDFTests(unittest.TestCase):
         actual = [page.extract_text() for page in PdfReader(self.output).pages]
         self.assertEqual(len(actual), 2)
         self.assertTrue(all("@" in page and " " in page for page in original))
-        self.assertEqual(actual, [page.translate(str.maketrans(" .@", "@. ")) for page in original])
+        expected = []
+        with fitz.open(self.input) as document:
+            for index, page in enumerate(document):
+                pixmap = page.get_pixmap(colorspace=fitz.csRGB, alpha=False)
+                negative = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height,
+                                       bytes(255 - value for value in pixmap.samples), False)
+                image_path = Path(self.tmp.name) / f"negative-{index}.png"
+                grid_path = Path(self.tmp.name) / f"negative-{index}.txt"
+                negative.save(str(image_path))
+                result = subprocess.run([str(self.converter), str(image_path), str(grid_path), "0",
+                                         "--block-size", "4", "--characters", " .@"],
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected.append([row.rstrip() for row in grid_path.read_text().splitlines()])
+        self.assertEqual([[row.rstrip() for row in page.splitlines()] for page in actual], expected)
 
         self.input = Path(self.tmp.name) / "existing.txt"
         self.input.write_text("@ \n", encoding="ascii")
