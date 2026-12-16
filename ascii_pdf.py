@@ -263,7 +263,7 @@ def render_pages(pages, output, font_path, margin, palette_path=None):
 
 
 def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
-              charset, characters, palette):
+              charset, characters, palette, invert=False):
     try:
         import pymupdf as fitz
     except ImportError as exc:
@@ -317,6 +317,8 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
                     command.extend(("--characters", characters))
                 if palette is not None:
                     command.extend(("--palette", str(palette)))
+                if invert:
+                    command.append("--invert")
                 result = subprocess.run(
                     command, capture_output=True, text=True, encoding="utf-8", errors="replace"
                 )
@@ -422,7 +424,8 @@ def commit_output(source, destination):
 def create_image_pdf(input_path, output_path, text_path, profile_path, font_path,
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
-                     font_size=None, leading_override=None, tone_map="palette-range"):
+                     font_size=None, leading_override=None, tone_map="palette-range",
+                     invert=False):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -510,6 +513,8 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             conversion.extend(("--characters", characters))
         if tone_map == "palette-range":
             conversion.extend(("--tone-map", tone_map))
+        if invert:
+            conversion.append("--invert")
         run_converter(conversion, "convert the image to ASCII")
         converted_rows = read_grid(staged_text)
         if (len(converted_rows[0]) != columns or len(converted_rows) != rows):
@@ -532,8 +537,10 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
 
 def create_pdf(input_path, output_path, font_path, page, margin, *, converter=None,
                dpi=DEFAULT_DPI, contrast="0", block_size=None, charset=None,
-               characters=None, palette=None):
+               characters=None, palette=None, invert=False):
     is_pdf = is_pdf_file(input_path)
+    if invert and not is_pdf:
+        raise ValueError("--invert requires image or PDF input")
     try:
         info = output_path.lstat()
     except FileNotFoundError:
@@ -551,7 +558,7 @@ def create_pdf(input_path, output_path, font_path, page, margin, *, converter=No
                 with tempfile.TemporaryDirectory(prefix="ascii-pdf-pages-") as directory:
                     pages = pdf_grids(
                         input_path, converter, Path(directory), dpi, contrast, block_size,
-                        charset, characters, palette
+                        charset, characters, palette, invert
                     )
                     render_pages(pages, stream, font_path, margin, palette)
             else:
@@ -585,6 +592,8 @@ def main():
                         help=f"rasterization DPI (default: {DEFAULT_DPI} for PDF, {MEASUREMENT_DPI} for image)")
     parser.add_argument("--contrast", choices=("0", "1"), default="0",
                         help="contrast mode for raster input (default: 0; palette-range already stretches contrast)")
+    parser.add_argument("--invert", action="store_true",
+                        help="reverse character brightness for image or PDF input")
     parser.add_argument("--block-size", type=int,
                         help="pixel averaging block (image default: 1, or auto-fit with --font-size; PDF default: about 120 columns)")
     parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
@@ -639,6 +648,7 @@ def main():
                 font_size=args.font_size,
                 leading_override=args.leading_em,
                 tone_map=args.tone_map if args.tone_map is not None else "palette-range",
+                invert=args.invert,
             )
             return 0
         if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \
@@ -651,7 +661,7 @@ def main():
         if not is_pdf and (
             args.converter is not None or args.dpi is not None or
             args.contrast != "0" or args.block_size is not None or
-            args.charset is not None or args.characters is not None
+            args.charset is not None or args.characters is not None or args.invert
         ):
             parser.error("image/PDF conversion options can only be used with raster or PDF input")
         create_pdf(
@@ -659,7 +669,7 @@ def main():
             args.margin * 72, converter=args.converter,
             dpi=args.dpi if args.dpi is not None else DEFAULT_DPI,
             contrast=args.contrast, block_size=args.block_size, charset=args.charset,
-            characters=args.characters, palette=args.palette
+            characters=args.characters, palette=args.palette, invert=args.invert
         )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

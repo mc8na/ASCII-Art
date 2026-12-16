@@ -619,7 +619,8 @@ static unsigned char selectCharacter(uint32_t luminance, const ToneMapping *tone
 
 static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
                               const ToneMapping *tone, bool legacyPalette,
-                              const CharacterPaletteEntry *palette, size_t paletteCount)
+                              const CharacterPaletteEntry *palette, size_t paletteCount,
+                              const unsigned char *inverted)
 {
     for (size_t y = 0; y < img->height; ++y) {
         for (size_t x = 0; x < img->width; ++x) {
@@ -636,6 +637,8 @@ static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
             } else {
                 character = selectCharacter(luminance, tone, palette, paletteCount);
             }
+            if (inverted)
+                character = inverted[character];
             if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 return false;
@@ -692,7 +695,7 @@ static bool scaledDimensions(size_t width, size_t height, size_t block,
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                               const ToneMapping *tone, size_t block, bool legacyPalette,
                               const CharacterPaletteEntry *palette, size_t paletteCount,
-                              long double rowRatio)
+                              long double rowRatio, const unsigned char *inverted)
 {
     size_t columns, rows;
     if (!scaledDimensions(img->width, img->height, block, rowRatio, &columns, &rows)) {
@@ -756,6 +759,8 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                                (tone->high - tone->low) + 0.5L);
                 character = selectMeasuredCharacter(darkness, palette, paletteCount);
             }
+            if (inverted)
+                character = inverted[character];
             if (fputc(character, fp) == EOF) {
                 fprintf(stderr, "Error writing output file '%s'\n", filename);
                 goto done;
@@ -776,7 +781,7 @@ done:
 static bool writeImage(const char *filename, Image *img, bool contrast, bool paletteRange,
                        bool legacy, size_t block, bool legacyPalette,
                        const CharacterPaletteEntry *palette, size_t paletteCount,
-                       long double rowRatio)
+                       long double rowRatio, const unsigned char *inverted)
 {
     struct stat outputStat;
     bool exists = lstat(filename, &outputStat) == 0;
@@ -864,9 +869,9 @@ static bool writeImage(const char *filename, Image *img, bool contrast, bool pal
 
     ToneMapping tone = toneMapping(img, contrast, paletteRange, palette, paletteCount);
     success = legacy ? writeLegacyPixels(fp, filename, img, &tone, legacyPalette,
-                                         palette, paletteCount) :
+                                         palette, paletteCount, inverted) :
                        writeScaledPixels(fp, filename, img, &tone, block, legacyPalette,
-                                         palette, paletteCount, rowRatio);
+                                         palette, paletteCount, rowRatio, inverted);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -1095,6 +1100,34 @@ static bool buildPalette(const char *preset, const char *customCharacters,
     return false;
 }
 
+static void buildInvertedPalette(bool legacyPalette, const CharacterPaletteEntry *palette,
+                                 size_t paletteCount, unsigned char *inverted)
+{
+    unsigned char characters[PRINTABLE_ASCII_COUNT];
+    if (legacyPalette) {
+        paletteCount = sizeof(legacyCharacters) - 1;
+        memcpy(characters, legacyCharacters, paletteCount);
+    } else {
+        CharacterPaletteEntry sorted[PRINTABLE_ASCII_COUNT];
+        for (size_t i = 0; i < paletteCount; ++i) {
+            CharacterPaletteEntry entry = palette[i];
+            size_t position = i;
+            while (position > 0 &&
+                   (sorted[position - 1].darkness > entry.darkness ||
+                    (sorted[position - 1].darkness == entry.darkness &&
+                     sorted[position - 1].character > entry.character))) {
+                sorted[position] = sorted[position - 1];
+                --position;
+            }
+            sorted[position] = entry;
+        }
+        for (size_t i = 0; i < paletteCount; ++i)
+            characters[i] = sorted[i].character;
+    }
+    for (size_t i = 0; i < paletteCount; ++i)
+        inverted[characters[i]] = characters[paletteCount - 1 - i];
+}
+
 static bool parsePositiveSize(const char *text, size_t *value)
 {
     char *end;
@@ -1162,7 +1195,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> "
                         "[--block-size N | --legacy] [--charset legacy|measured|balanced | "
                         "--characters CHARS] [--palette FILE] "
-                        "[--tone-map absolute|palette-range]\n", argv[0]);
+                        "[--tone-map absolute|palette-range] [--invert]\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
@@ -1172,13 +1205,15 @@ int main(int argc, char *argv[])
     size_t block = 1;
     bool legacy = false, blockSpecified = false;
     bool charsetSpecified = false, charactersSpecified = false, paletteSpecified = false;
-    bool toneSpecified = false, paletteRange = false;
+    bool toneSpecified = false, paletteRange = false, invert = false;
     const char *charset = "legacy";
     const char *customCharacters = NULL;
     const char *paletteFilename = NULL;
     for (int i = 4; i < argc; ++i) {
         if (strcmp(argv[i], "--legacy") == 0 && !legacy) {
             legacy = true;
+        } else if (strcmp(argv[i], "--invert") == 0 && !invert) {
+            invert = true;
         } else if (strcmp(argv[i], "--block-size") == 0 && !blockSpecified && i + 1 < argc) {
             const char *text = argv[++i];
             char *end;
@@ -1257,11 +1292,16 @@ int main(int argc, char *argv[])
                       &paletteCount, customPalette))
         return 1;
 
+    unsigned char inverted[128];
+    if (invert)
+        buildInvertedPalette(legacyPalette, palette, paletteCount, inverted);
+
     Image img = {0};
     bool success = readImage(argv[1], &img);
     if (success)
         success = writeImage(argv[2], &img, argv[3][0] == '1', paletteRange, legacy, block,
-                             legacyPalette, palette, paletteCount, rowRatio);
+                             legacyPalette, palette, paletteCount, rowRatio,
+                             invert ? inverted : NULL);
     if (img.luminance && fclose(img.luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;

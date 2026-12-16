@@ -360,6 +360,50 @@ class PDFTests(unittest.TestCase):
         self.assertEqual(absolute[0][0], absolute[0][1])
         self.assertNotEqual(absolute[0][-1], " ")
 
+    def test_invert_image_pdf_matches_inverted_text_grid(self):
+        self.input = Path(self.tmp.name) / "invert.ppm"
+        self.input.write_bytes(b"P6\n2 8\n255\n" + bytes([0] * 3 + [255] * 3) * 8)
+        options = ("--image", "--converter", str(self.converter), "--font-size", "12",
+                   "--block-size", "1", "--characters", " .@")
+        normal = self.convert(*options)
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertTrue(all(row == "@ " for row in rows))
+        inverted = self.convert(*options, "--invert", "--contrast", "1")
+        self.assertEqual(inverted.returncode, 0, inverted.stderr)
+        inverted_rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(inverted_rows, [" @"] * len(rows))
+        self.assertEqual(PdfReader(self.output).pages[0].extract_text().splitlines(),
+                         inverted_rows)
+
+    def test_invert_pdf_input_and_reject_existing_text_input(self):
+        self.input = Path(self.tmp.name) / "source.pdf"
+        document = fitz.open()
+        for side in (0, 1):
+            page = document.new_page(width=144, height=144)
+            page.draw_rect(fitz.Rect(side * 72, 0, (side + 1) * 72, 144),
+                           color=(0, 0, 0), fill=(0, 0, 0))
+        document.save(self.input)
+        document.close()
+        options = ("--characters", " .@", "--dpi", "72", "--block-size", "4")
+        normal = self.convert(*options)
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        original = [page.extract_text() for page in PdfReader(self.output).pages]
+        inverted = self.convert(*options, "--invert")
+        self.assertEqual(inverted.returncode, 0, inverted.stderr)
+        actual = [page.extract_text() for page in PdfReader(self.output).pages]
+        self.assertEqual(len(actual), 2)
+        self.assertTrue(all("@" in page and " " in page for page in original))
+        self.assertEqual(actual, [page.translate(str.maketrans(" .@", "@. ")) for page in original])
+
+        self.input = Path(self.tmp.name) / "existing.txt"
+        self.input.write_text("@ \n", encoding="ascii")
+        self.output.write_bytes(b"keep")
+        rejected = self.convert("--invert")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"image/PDF conversion options", rejected.stderr)
+        self.assertEqual(self.output.read_bytes(), b"keep")
+
     def test_unmeasurable_fitted_size_reports_error_without_replacing_outputs(self):
         self.input = Path(self.tmp.name) / "image.ppm"
         self.write_black_ppm(self.input, 128, 128)

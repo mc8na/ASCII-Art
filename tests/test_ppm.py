@@ -176,6 +176,68 @@ class PPMCLITests(unittest.TestCase):
                 self.assertEqual(stretched.returncode, 0, stretched.stderr)
                 self.assertEqual(self.output.read_bytes(), b"@+`\n")
 
+    def test_invert_reverses_selected_legacy_characters_after_contrast(self):
+        image = self.directory / "invert.ppm"
+        image.write_bytes(b"P6\n3 2\n255\n" + bytes([40] * 3 + [90] * 3 + [140] * 3) * 2)
+        for geometry in (("--legacy",), ("--block-size", "1")):
+            for mode in ("0", "1"):
+                with self.subTest(geometry=geometry, mode=mode):
+                    normal = self.run_ppm(image, self.output, mode, *geometry)
+                    self.assertEqual(normal.returncode, 0, normal.stderr)
+                    original = self.output.read_bytes()
+                    result = self.run_ppm(image, self.output, mode, *geometry, "--invert")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        self.output.read_bytes(),
+                        original.translate(bytes.maketrans(b"`.-:|+x=X#@", b"@#X=x+|:-.`"))
+                    )
+
+    def test_invert_measured_custom_and_uniform_palettes(self):
+        image = self.directory / "invert-measured.ppm"
+        image.write_bytes(b"P6\n3 1\n255\n" + bytes([40] * 3 + [145] * 3 + [250] * 3))
+        for geometry in (("--legacy",), ("--block-size", "1")):
+            for mode in ("0", "1"):
+                with self.subTest(geometry=geometry, mode=mode):
+                    result = self.run_ppm(
+                        image, self.output, mode, *geometry, "--characters", " .@",
+                        "--tone-map", "palette-range", "--invert"
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.output.read_bytes(), b" .@\n")
+        for charset in ("measured", "balanced"):
+            result = self.run_ppm(image, self.output, "1", "--legacy",
+                                  "--charset", charset, "--invert")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = self.output.read_bytes()
+            self.assertEqual(output[0], ord(" "))
+            self.assertEqual(output[2], ord("@"))
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([255] * 6))
+        result = self.run_ppm(image, self.output, "0", "--legacy",
+                              "--characters", " .@", "--invert")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@@\n")
+        result = self.run_ppm(image, self.output, "0", "--legacy",
+                              "--characters", "x", "--invert")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"xx\n")
+
+    def test_invert_profile_ranks_by_darkness_despite_unordered_entries_and_ties(self):
+        image = self.directory / "profile-invert.ppm"
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([0] * 3 + [255] * 3))
+        profile = self.directory / "unordered.profile"
+        lines = (ROOT / "character_palette.profile").read_text(encoding="ascii").splitlines()
+        entries = [line.split() for line in lines[6:]]
+        next(entry for entry in entries if entry[0] == "96")[1] = "0"
+        entries.reverse()
+        profile.write_text("\n".join(lines[:6] + [" ".join(entry) for entry in entries]) + "\n",
+                           encoding="ascii")
+        result = self.run_ppm(image, self.output, "0", "--legacy",
+                              "--palette", profile, "--invert")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ordered = sorted(entries, key=lambda entry: (int(entry[1]), int(entry[0])))
+        expected = bytes((int(ordered[0][0]), int(ordered[-2][0]))) + b"\n"
+        self.assertEqual(self.output.read_bytes(), expected)
+
     def test_contrast_stretches_luminance_not_individual_channels(self):
         image = self.directory / "color-contrast.ppm"
         image.write_bytes(

@@ -11,7 +11,7 @@ on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Run:
-./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range]
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert]
 
 By default, each pixel starts as one 1x1 block. --block-size N averages NxN
 blocks first, reducing the number of columns to ceil(width/N); partial blocks
@@ -36,6 +36,14 @@ measured glyphs. It includes contrast stretching, so the 0/1 mode makes no
 difference for nonuniform images. Uniform images use absolute matching.
 With `--charset legacy`, palette-range uses the legacy characters but selects
 them by measured glyph darkness rather than the legacy fixed thresholds.
+
+`--invert` reverses the selected character palette after normal brightness
+mapping: each glyph is replaced by the one at the opposite end of the palette.
+Measured glyphs are ranked by darkness, with character code breaking ties.
+This reverses light and dark without changing contrast or quantization
+boundaries; it is not the same as inverting image brightness before matching
+unevenly spaced glyphs. A single-character palette is unchanged. The legacy
+palette's lightest character is a backtick, not a space.
 
 Character palettes:
 
@@ -123,6 +131,7 @@ python3 ascii_pdf.py document.pdf ascii-document.pdf
 python3 ascii_pdf.py document.pdf custom-font.pdf --font /path/to/Mono.ttf \
   --palette mono.palette --charset balanced
 python3 ascii_pdf.py photo.png photo.pdf --image
+python3 ascii_pdf.py photo.png negative.pdf --image --invert
 python3 ascii_pdf.py photo.png poster.pdf --image --font /path/to/Mono.ttf \
   --page-size 24x36 --dpi 300 --leading-em 1.2
 
@@ -146,6 +155,9 @@ font, and can be printed at its page size; enlarging it does not add detail.
 For PDF input, the helper renders every source page at 150 DPI by default,
 converts each page to ASCII using the adjacent ppm-ascii executable, and writes
 all pages to one output PDF while preserving each page's size and orientation.
+Use `--invert` with image or PDF input to reverse the selected glyph palette.
+It is not supported for existing ASCII text input, whose source palette is
+not recorded.
 When using a non-default font for PDF input, pass a profile measured with that
 exact font; `--charset` and `--characters` select its measured symbols.
 The default block size targets about 120 ASCII columns per page; use --dpi,
