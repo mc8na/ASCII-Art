@@ -181,6 +181,10 @@ palette profile. With `photo.pdf` as output, the defaults are `photo.txt` and
 paths. It defaults to DejaVu Sans Mono, 300 DPI measurement,
 Letter page, and 0.5-inch margins. Leading is derived from the font's vertical
 metrics using the precedence above; `--leading-em` overrides it.
+Measured palettes are cached under `$XDG_CACHE_HOME/ascii-art/palettes` (or
+`~/.cache/ascii-art/palettes` when `XDG_CACHE_HOME` is unset). Cache entries are
+keyed by font and measurement settings and are revalidated before use. Use
+`--no-palette-cache` to bypass both cache reads and writes.
 
 By default, the workflow uses 1x1 pixel blocks and fits the font size to the
 page, preserving maximum detail. Font-based vertical aspect correction still

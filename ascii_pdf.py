@@ -188,6 +188,49 @@ def validate_palette_font(font, font_path, palette_path):
     return profile
 
 
+def palette_profile_matches(profile, font_size, dpi, advance, leading, metrics_source):
+    return (
+        profile.dpi == dpi and profile.metrics_source == metrics_source and
+        abs(profile.advance - advance) <= 0.000001 and
+        abs(profile.leading - leading) <= 1e-9 and
+        abs(profile.font_size - font_size) <= 1e-8
+    )
+
+
+def palette_cache_path(font_path, font_size, dpi, leading, metrics_source):
+    font_digest = hashlib.sha256()
+    with font_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            font_digest.update(chunk)
+    key = "\n".join((
+        font_digest.hexdigest(), f"{font_size:.17g}", str(dpi),
+        f"{leading:.17g}", metrics_source, current_renderer_id(),
+    ))
+    cache_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return cache_home / "ascii-art" / "palettes" / f"{cache_digest}.profile"
+
+
+def restore_cached_palette(cache_path, profile_path, font, font_path, font_size,
+                           dpi, advance, leading, metrics_source):
+    try:
+        profile = validate_palette_font(font, font_path, cache_path)
+        if not palette_profile_matches(profile, font_size, dpi, advance, leading, metrics_source):
+            return None
+        shutil.copyfile(cache_path, profile_path)
+        return profile
+    except (OSError, ValueError):
+        return None
+
+
+def store_cached_palette(profile_path, cache_path):
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        commit_output(profile_path, cache_path)
+    except (OSError, ValueError):
+        pass
+
+
 def grid_fit_size_dimensions(columns, row_count, font, page, margin, leading=LEADING):
     advance = font.face.charWidths[ord("M")] / 1000
     x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
@@ -462,7 +505,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
                      font_size=None, leading_override=None, tone_map=None,
-                     invert=False, color_aware=False):
+                     invert=False, color_aware=False, use_palette_cache=True):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -535,13 +578,26 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
         ]
         if leading_override is not None:
             measure_command.extend(("--leading-em", f"{leading_override:.17g}"))
-        run_converter(measure_command, "measure the selected font palette")
-        profile = read_palette_profile(palette_path, font_path)
-        if (profile.dpi != dpi or profile.metrics_source != metric_source or
-                abs(profile.advance - advance) > 0.000001 or
-                abs(profile.leading - leading) > 1e-9 or
-                abs(profile.font_size - measured_size) > 1e-8):
-            raise ValueError("measured palette metrics differ from the image preflight")
+        cache_path = (
+            palette_cache_path(font_path, measured_size, dpi, leading, metric_source)
+            if use_palette_cache else None
+        )
+        profile = (
+            restore_cached_palette(
+                cache_path, palette_path, font, font_path, measured_size,
+                dpi, advance, leading, metric_source,
+            )
+            if cache_path else None
+        )
+        if profile is None:
+            run_converter(measure_command, "measure the selected font palette")
+            profile = validate_palette_font(font, font_path, palette_path)
+            if not palette_profile_matches(
+                profile, measured_size, dpi, advance, leading, metric_source
+            ):
+                raise ValueError("measured palette metrics differ from the image preflight")
+            if cache_path:
+                store_cached_palette(palette_path, cache_path)
 
         staged_text = work_dir / "image.txt"
         conversion = [
@@ -659,6 +715,8 @@ def main():
                         help="image mode: ASCII grid output (default: PDF path with .txt suffix)")
     parser.add_argument("--profile-output", type=Path,
                         help="image mode: palette profile output (default: PDF path with .profile suffix)")
+    parser.add_argument("--no-palette-cache", action="store_true",
+                        help="image mode: do not read or write the measured palette cache")
     args = parser.parse_args()
     if args.block_size is not None and args.block_size <= 0:
         parser.error("--block-size must be positive")
@@ -674,6 +732,8 @@ def main():
             parser.error("--charset and --characters cannot be combined")
         if args.color_aware and not args.image:
             parser.error("--color-aware requires --image")
+        if args.no_palette_cache and not args.image:
+            parser.error("--no-palette-cache requires --image")
         if args.color_aware and args.contrast != "0":
             parser.error("--color-aware cannot be combined with --contrast 1")
         if args.image:
@@ -702,6 +762,7 @@ def main():
                 tone_map=args.tone_map,
                 invert=args.invert,
                 color_aware=args.color_aware,
+                use_palette_cache=not args.no_palette_cache,
             )
             return 0
         if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \

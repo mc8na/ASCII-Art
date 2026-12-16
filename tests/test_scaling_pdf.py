@@ -8,6 +8,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import ascii_pdf
+
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -480,6 +482,65 @@ class PDFTests(unittest.TestCase):
         result = self.convert("--color-aware")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"requires --image", result.stderr)
+        result = self.convert("--no-palette-cache")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"requires --image", result.stderr)
+
+    def test_palette_cache_reuses_profiles_and_recovers_from_corruption(self):
+        self.input = Path(self.tmp.name) / "input.ppm"
+        self.write_black_ppm(self.input, 2, 2)
+        cache_home = Path(self.tmp.name) / "cache"
+        original_run = ascii_pdf.run_converter
+        measurement_commands = []
+
+        def count_measurements(command, description):
+            if len(command) > 1 and Path(command[1]).name == "measure_palette.py":
+                measurement_commands.append(command)
+            return original_run(command, description)
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_home)}):
+            with patch.object(ascii_pdf, "run_converter", side_effect=count_measurements):
+                for name in ("first", "second"):
+                    base = Path(self.tmp.name) / name
+                    ascii_pdf.create_image_pdf(
+                        self.input, base.with_suffix(".pdf"), base.with_suffix(".txt"),
+                        base.with_suffix(".profile"), FONT, (612, 792), 36,
+                        converter=self.converter, font_size=12,
+                    )
+                self.assertEqual(len(measurement_commands), 1)
+                cached_profile = next(cache_home.rglob("*.profile"))
+                cached_profile.write_bytes(b"corrupt")
+                base = Path(self.tmp.name) / "recovered"
+                ascii_pdf.create_image_pdf(
+                    self.input, base.with_suffix(".pdf"), base.with_suffix(".txt"),
+                    base.with_suffix(".profile"), FONT, (612, 792), 36,
+                    converter=self.converter, font_size=12,
+                )
+                self.assertEqual(len(measurement_commands), 2)
+
+                base = Path(self.tmp.name) / "uncached"
+                ascii_pdf.create_image_pdf(
+                    self.input, base.with_suffix(".pdf"), base.with_suffix(".txt"),
+                    base.with_suffix(".profile"), FONT, (612, 792), 36,
+                    converter=self.converter, font_size=12, use_palette_cache=False,
+                )
+                self.assertEqual(len(measurement_commands), 3)
+
+    def test_palette_cache_key_covers_measurement_inputs(self):
+        with patch.object(ascii_pdf, "current_renderer_id", return_value="renderer-a"):
+            baseline = ascii_pdf.palette_cache_path(FONT, 12, 300, 1.2, "hhea")
+            variants = (
+                ascii_pdf.palette_cache_path(FONT, 13, 300, 1.2, "hhea"),
+                ascii_pdf.palette_cache_path(FONT, 12, 301, 1.2, "hhea"),
+                ascii_pdf.palette_cache_path(FONT, 12, 300, 1.3, "hhea"),
+                ascii_pdf.palette_cache_path(FONT, 12, 300, 1.2, "override"),
+            )
+        with patch.object(ascii_pdf, "current_renderer_id", return_value="renderer-b"):
+            variants += (ascii_pdf.palette_cache_path(FONT, 12, 300, 1.2, "hhea"),)
+        self.assertTrue(all(path != baseline for path in variants))
+        if ALTERNATE_FONT.exists():
+            alternate = ascii_pdf.palette_cache_path(ALTERNATE_FONT, 12, 300, 1.2, "hhea")
+            self.assertNotEqual(alternate, baseline)
 
     def test_image_workflow_writes_a_locked_text_pdf_and_profile(self):
         self.input = Path(self.tmp.name) / "image.ppm"
