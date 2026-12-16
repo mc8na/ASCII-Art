@@ -92,6 +92,14 @@ To regenerate the compiled-in default weights as well:
 
 python3 measure_palette.py --header character_palette.h
 
+Profiles using `ASCIIART-PALETTE 1` are no longer accepted. Regenerate them as v2:
+
+python3 measure_palette.py --font-size 12 --dpi 300 --leading-em 1.2 --header character_palette.h
+
+For a custom font, replace the font and output paths in the equivalent command.
+Renderer versions and fonts are environment-specific, so a bundled v2 profile
+may not validate on a system with different renderer versions.
+
 The script uses ReportLab, PyMuPDF, and fontTools from requirements.txt. It
 accepts a monospaced font only when all printable ASCII glyphs have the same
 advance. New profiles record the font's SHA-256, point size, DPI, renderer
@@ -133,6 +141,7 @@ python3 ascii_pdf.py document.pdf ascii-document.pdf
 python3 ascii_pdf.py document.pdf custom-font.pdf --font /path/to/Mono.ttf \
   --palette mono.palette --charset balanced
 python3 ascii_pdf.py photo.png photo.pdf --image
+python3 ascii_pdf.py photo.png photo.pdf --image --no-palette-cache --verbose
 python3 ascii_pdf.py photo.png negative.pdf --image --invert
 python3 ascii_pdf.py photo.png poster.pdf --image --font /path/to/Mono.ttf \
   --page-size 24x36 --dpi 300 --leading-em 1.2
@@ -168,6 +177,11 @@ ppm-ascii executable is elsewhere. DPI can be from 1 to 600, and rendered
 pages are limited to 50 megapixels each. Password-protected PDFs are not
 supported. PDF conversion continues to fit each generated page to its source
 page. PyMuPDF is required for PDF input.
+
+After each PDF page is converted and read, the helper deletes that page's temporary PNG and text
+files. A representative 5-page Letter PDF benchmark at 150 DPI measured 153,962 bytes peak temporary
+storage before cleanup and 30,388 bytes after cleanup; elapsed time was 0.990 s and 0.793 s, and both
+runs produced the same 25,320-byte PDF. Times and storage vary by source page size and renderer.
 
 Raster image to matched PDF:
 

@@ -1,7 +1,9 @@
-ASCIIART-PALETTE 1
+ASCIIART-PALETTE 2
 font_size 12
 dpi 300
 font_sha256 c805f9436dbc268644c1d9584f01a601a653e028e08fd74b9b949f6cf8304d88
+renderer reportlab-4.5.1,pymupdf-1.28.2
+metrics_source override
 advance 0.60205078125
 leading 1.2
 32 0 1

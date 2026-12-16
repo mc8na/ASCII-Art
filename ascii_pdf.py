@@ -100,14 +100,17 @@ def current_renderer_id():
 def read_palette_profile(path, font_path):
     try:
         lines = path.read_text(encoding="ascii").splitlines()
-        if not lines or not re.fullmatch(r"ASCIIART-PALETTE [12]", lines[0]):
+        if not lines:
             raise ValueError("unsupported palette profile format")
-        version = int(lines[0].split()[1])
-        expected = (
-            ("font_size", "dpi", "font_sha256", "renderer", "metrics_source", "advance", "leading")
-            if version == 2 else
-            ("font_size", "dpi", "font_sha256", "advance", "leading")
-        )
+        if re.fullmatch(r"ASCIIART-PALETTE 1", lines[0]):
+            raise ValueError(
+                "ASCIIART-PALETTE 1 is unsupported; regenerate the profile with "
+                "'python3 measure_palette.py --font-size 12 --dpi 300 --leading-em 1.2 "
+                "--header character_palette.h'"
+            )
+        if not re.fullmatch(r"ASCIIART-PALETTE 2", lines[0]):
+            raise ValueError("unsupported palette profile format; expected ASCIIART-PALETTE 2")
+        expected = ("font_size", "dpi", "font_sha256", "renderer", "metrics_source", "advance", "leading")
         fields = {}
         for line, name in zip(lines[1:], expected):
             parts = line.split(maxsplit=1)
@@ -186,24 +189,41 @@ def palette_cache_path(font_path, font_size, dpi, leading, metrics_source):
     return cache_home / "ascii-art" / "palettes" / f"{cache_digest}.profile"
 
 
+def verbose_diagnostic(verbose, message):
+    if verbose:
+        print(f"ascii_pdf: {message}", file=sys.stderr)
+
+
 def restore_cached_palette(cache_path, profile_path, font, font_path, font_size,
-                           dpi, advance, leading, metrics_source):
+                           dpi, advance, leading, metrics_source, verbose=False):
     try:
-        profile = validate_palette_font(font, font_path, cache_path)
+        cache_bytes = cache_path.read_bytes()
+    except FileNotFoundError:
+        verbose_diagnostic(verbose, "palette cache miss")
+        return None
+    except OSError:
+        verbose_diagnostic(verbose, "palette cache unavailable")
+        return None
+    try:
+        profile_path.write_bytes(cache_bytes)
+        profile = validate_palette_font(font, font_path, profile_path)
         if not palette_profile_matches(profile, font_size, dpi, advance, leading, metrics_source):
+            verbose_diagnostic(verbose, "palette cache miss: staged entry metrics differ")
             return None
-        shutil.copyfile(cache_path, profile_path)
+        verbose_diagnostic(verbose, "palette cache hit")
         return profile
     except (OSError, ValueError):
+        verbose_diagnostic(verbose, "palette cache miss: corrupt staged entry")
         return None
 
 
-def store_cached_palette(profile_path, cache_path):
+def store_cached_palette(profile_path, cache_path, verbose=False):
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         commit_output(profile_path, cache_path)
-    except (OSError, ValueError):
-        pass
+        verbose_diagnostic(verbose, "palette cache write succeeded")
+    except (OSError, ValueError) as exc:
+        verbose_diagnostic(verbose, f"palette cache write failed: {exc.__class__.__name__}")
 
 
 def grid_fit_size_dimensions(columns, row_count, font, page, margin, leading=LEADING):
@@ -318,7 +338,7 @@ def render_pages(pages, output, font_path, margin, palette_path=None):
 
 
 def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
-              charset, characters, palette, invert=False):
+              charset, characters, palette, invert=False, verbose=False):
     try:
         import pymupdf as fitz
     except ImportError as exc:
@@ -379,7 +399,16 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
                     f"ASCII conversion failed for PDF page {index + 1}"
                     + (f": {detail}" if detail else "")
                 )
-            yield read_conversion_result(request).rows, page_size
+            try:
+                yield read_conversion_result(request).rows, page_size
+            finally:
+                for staged_path in (text_path, image_path):
+                    try:
+                        staged_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
 
 
 def run_converter(command, description):
@@ -559,7 +588,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
                      font_size=None, leading_override=None, tone_map=None,
-                     invert=False, color_aware=False, use_palette_cache=True):
+                     invert=False, color_aware=False, use_palette_cache=True, verbose=False):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -636,14 +665,17 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             palette_cache_path(font_path, measured_size, dpi, leading, metric_source)
             if use_palette_cache else None
         )
+        if not use_palette_cache:
+            verbose_diagnostic(verbose, "palette cache bypass: reads and writes disabled")
         profile = (
             restore_cached_palette(
                 cache_path, palette_path, font, font_path, measured_size,
-                dpi, advance, leading, metric_source,
+                dpi, advance, leading, metric_source, verbose,
             )
             if cache_path else None
         )
         if profile is None:
+            verbose_diagnostic(verbose, "selected conversion path: measure palette then convert image")
             run_converter(measure_command, "measure the selected font palette")
             profile = validate_palette_font(font, font_path, palette_path)
             if not palette_profile_matches(
@@ -651,7 +683,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             ):
                 raise ValueError("measured palette metrics differ from the image preflight")
             if cache_path:
-                store_cached_palette(palette_path, cache_path)
+                store_cached_palette(palette_path, cache_path, verbose)
 
         staged_text = work_dir / "image.txt"
         color_path = work_dir / "colors.ppm"
@@ -685,7 +717,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
 
 def create_pdf(input_path, output_path, font_path, page, margin, *, converter=None,
                dpi=DEFAULT_DPI, contrast="0", block_size=None, charset=None,
-               characters=None, palette=None, invert=False):
+               characters=None, palette=None, invert=False, verbose=False):
     is_pdf = is_pdf_file(input_path)
     if invert and not is_pdf:
         raise ValueError("--invert requires image or PDF input")
@@ -704,12 +736,14 @@ def create_pdf(input_path, output_path, font_path, page, margin, *, converter=No
             if is_pdf:
                 converter = converter or Path(__file__).with_name("ppm-ascii")
                 with tempfile.TemporaryDirectory(prefix="ascii-pdf-pages-") as directory:
+                    verbose_diagnostic(verbose, "selected conversion path: render PDF pages, convert each page, then write PDF")
                     pages = pdf_grids(
                         input_path, converter, Path(directory), dpi, contrast, block_size,
-                        charset, characters, palette, invert
+                        charset, characters, palette, invert, verbose
                     )
                     render_pages(pages, stream, font_path, margin, palette)
             else:
+                verbose_diagnostic(verbose, "selected conversion path: render ASCII text grid directly to PDF")
                 rows = read_grid(input_path)
                 render(rows, stream, font_path, page, margin, palette)
             stream.flush()
@@ -725,44 +759,54 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="ASCII text grid, PDF document, or image with --image")
     parser.add_argument("output", type=Path, help="PDF output file")
-    parser.add_argument("--font", type=Path, default=Path(DEFAULT_FONT),
+
+    shared = parser.add_argument_group("shared options")
+    shared.add_argument("--font", type=Path, default=Path(DEFAULT_FONT),
                         help="monospaced TTF font path")
-    parser.add_argument("--image", action="store_true",
+    shared.add_argument("--margin", type=parse_margin, default=0.5,
+                        help="page margin in inches (text: default 0.5; image/PDF: default 0.5)")
+    shared.add_argument("--palette", type=Path,
+                        help="text/PDF/image font profile; image mode creates a new profile")
+    shared.add_argument("--charset", choices=("measured", "balanced"),
+                        help="character palette for image or PDF input")
+    shared.add_argument("--characters",
+                        help="custom measured character subset for image or PDF input")
+    shared.add_argument("--invert", action="store_true",
+                        help="convert negative source for image or PDF input; not text")
+    shared.add_argument("--dpi", type=int,
+                        help="rasterization DPI (PDF default: 150; image default: 300)")
+    shared.add_argument("--contrast", choices=("0", "1"), default="0",
+                        help="raster contrast mode for image/PDF input (default: 0)")
+    shared.add_argument("--block-size", type=int,
+                        help="pixel averaging block; image/PDF input only")
+    shared.add_argument("--verbose", action="store_true",
+                        help="report cache state and selected conversion path to stderr")
+
+    image = parser.add_argument_group("raster image options (--image)")
+    image.add_argument("--image", action="store_true",
                         help="convert a raster image to a measured ASCII grid and matching PDF")
-    parser.add_argument("--color-aware", action="store_true",
-                        help="image mode: jointly select glyphs and ink colors on white")
-    parser.add_argument("--page-size", type=parse_page, default=None,
-                        help="Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
-    parser.add_argument("--landscape", action="store_true",
-                        help="swap page width and height")
-    parser.add_argument("--margin", type=parse_margin, default=0.5, help="margin in inches (default: 0.5)")
-    parser.add_argument("--converter", type=Path,
-                        help="path to the ppm-ascii executable (image or PDF input)")
-    parser.add_argument("--dpi", type=int,
-                        help=f"rasterization DPI (default: {DEFAULT_DPI} for PDF, {MEASUREMENT_DPI} for image)")
-    parser.add_argument("--contrast", choices=("0", "1"), default="0",
-                        help="contrast mode for raster input (default: 0; palette-range already stretches contrast)")
-    parser.add_argument("--invert", action="store_true",
-                        help="convert the negative of image or PDF input")
-    parser.add_argument("--block-size", type=int,
-                        help="pixel averaging block (image default: 1, or auto-fit with --font-size; PDF default: about 120 columns)")
-    parser.add_argument("--charset", choices=("measured", "balanced"),
-                        help="character palette for image/PDF input")
-    parser.add_argument("--characters", help="custom measured character subset for image/PDF input")
-    parser.add_argument("--palette", type=Path,
-                        help="measured palette profile for text/PDF input and its selected font")
-    parser.add_argument("--font-size", type=float,
-                        help="image mode: target font size in points (default: fit the grid to the page)")
-    parser.add_argument("--tone-map", choices=("palette-range", "absolute"),
-                        help="image mode: map tones into the palette range (default) or match absolute colors/brightness")
-    parser.add_argument("--leading-em", type=float,
-                        help="image mode: override font-derived line spacing in em")
-    parser.add_argument("--text-output", type=Path,
-                        help="image mode: ASCII grid output (default: PDF path with .txt suffix)")
-    parser.add_argument("--profile-output", type=Path,
-                        help="image mode: palette profile output (default: PDF path with .profile suffix)")
-    parser.add_argument("--no-palette-cache", action="store_true",
-                        help="image mode: do not read or write the measured palette cache")
+    image.add_argument("--color-aware", action="store_true",
+                        help="jointly select glyphs and ink colors on white")
+    image.add_argument("--font-size", type=float,
+                        help="target font size in points (default: fit the grid to the page)")
+    image.add_argument("--tone-map", choices=("palette-range", "absolute"),
+                        help="palette-range (default) or absolute matching")
+    image.add_argument("--leading-em", type=float,
+                        help="override font-derived line spacing in em")
+    image.add_argument("--text-output", type=Path,
+                        help="ASCII grid output (default: PDF path with .txt suffix)")
+    image.add_argument("--profile-output", type=Path,
+                        help="palette profile output (default: PDF path with .profile suffix)")
+    image.add_argument("--no-palette-cache", action="store_true",
+                        help="do not read or write the measured palette cache")
+
+    text_pdf = parser.add_argument_group("text/PDF layout and conversion options")
+    text_pdf.add_argument("--page-size", type=parse_page, default=None,
+                        help="text: Letter, A4, or WIDTHxHEIGHT inches (default: Letter)")
+    text_pdf.add_argument("--landscape", action="store_true",
+                        help="text only: swap page width and height")
+    text_pdf.add_argument("--converter", type=Path,
+                        help="PDF input only: path to the ppm-ascii executable")
     args = parser.parse_args()
     if args.block_size is not None and args.block_size <= 0:
         parser.error("--block-size must be positive")
@@ -809,6 +853,7 @@ def main():
                 invert=args.invert,
                 color_aware=args.color_aware,
                 use_palette_cache=not args.no_palette_cache,
+                verbose=args.verbose,
             )
             return 0
         if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \
@@ -829,7 +874,8 @@ def main():
             args.margin * 72, converter=args.converter,
             dpi=args.dpi if args.dpi is not None else DEFAULT_DPI,
             contrast=args.contrast, block_size=args.block_size, charset=args.charset,
-            characters=args.characters, palette=args.palette, invert=args.invert
+            characters=args.characters, palette=args.palette, invert=args.invert,
+            verbose=args.verbose,
         )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

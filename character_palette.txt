@@ -1,5 +1,7 @@
 Measured monospaced ASCII palette: /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
 Font size: 12 pt; line spacing: 1.2 em; rasterization: 300 DPI
+Line spacing source: override
+Renderer: ReportLab 4.5.1; PyMuPDF 1.28.2
 Black glyphs on white background; average brightness covers the full fixed cell.
 Darkness is 1 - normalized average brightness; values range from 0 (white) to 1 (black).
 Cell: 0.602050781 em advance by 1.2 em; baseline centers the font bounding box vertically.

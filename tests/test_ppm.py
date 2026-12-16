@@ -5,6 +5,8 @@ import sys
 import tempfile
 import threading
 import unittest
+
+import ascii_pdf
 from pathlib import Path
 
 try:
@@ -227,15 +229,38 @@ class PPMCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"xx\n")
 
+    def test_v1_profile_is_rejected_by_c_and_python_readers(self):
+        image = self.directory / "sample.ppm"
+        image.write_bytes(b"P6\n1 1\n255\n" + bytes([128] * 3))
+        profile = self.directory / "v1.profile"
+        lines = (ROOT / "character_palette.profile").read_text(encoding="ascii").splitlines()
+        v1_lines = [
+            "ASCIIART-PALETTE 1",
+            *lines[1:3],
+            lines[3],
+            lines[6],
+            lines[7],
+            *lines[8:],
+        ]
+        profile.write_text("\n".join(v1_lines) + "\n", encoding="ascii")
+
+        c_result = self.run_ppm(image, self.output, "0", "--palette", profile)
+        self.assertNotEqual(c_result.returncode, 0)
+        self.assertIn(b"unsupported ASCIIART-PALETTE 1", c_result.stderr)
+        self.assertIn(b"Regenerate it", c_result.stderr)
+
+        with self.assertRaisesRegex(ValueError, "ASCIIART-PALETTE 1 is unsupported.*regenerate"):
+            ascii_pdf.read_palette_profile(profile, ROOT / "Ski.ppm")
+
     def test_invert_profile_matches_complement_with_unordered_entries_and_ties(self):
         image = self.directory / "profile-invert.ppm"
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([0] * 3 + [255] * 3))
         profile = self.directory / "unordered.profile"
         lines = (ROOT / "character_palette.profile").read_text(encoding="ascii").splitlines()
-        entries = [line.split() for line in lines[6:]]
+        entries = [line.split() for line in lines[8:]]
         next(entry for entry in entries if entry[0] == "96")[1] = "0"
         entries.reverse()
-        profile.write_text("\n".join(lines[:6] + [" ".join(entry) for entry in entries]) + "\n",
+        profile.write_text("\n".join(lines[:8] + [" ".join(entry) for entry in entries]) + "\n",
                            encoding="ascii")
         result = self.run_ppm(image, self.output, "0", "--palette", profile, "--invert")
         self.assertEqual(result.returncode, 0, result.stderr)
