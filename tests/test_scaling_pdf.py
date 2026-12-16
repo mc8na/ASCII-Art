@@ -8,6 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import ascii_conversion
 import ascii_pdf
 
 try:
@@ -276,6 +277,42 @@ class ScalingTests(unittest.TestCase):
                 self.assertEqual(self.output.read_bytes(), b"keep")
                 self.assertEqual(colors.read_bytes(), b"keep")
 
+    def test_conversion_api_validates_requests_and_reads_grid_results(self):
+        self.image_data([[0, 255], [128, 64]])
+        colors = Path(self.tmp.name) / "colors.ppm"
+        request = ascii_conversion.ConversionRequest(
+            converter=self.exe, input_path=self.image, text_output=self.output,
+            block_size=1, palette=ROOT / "character_palette.profile",
+            tone_map="palette-range", color_output=colors,
+        )
+        result = subprocess.run(request.command(), capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        converted = ascii_conversion.read_conversion_result(request)
+        self.assertEqual(converted.rows, tuple(ascii_conversion.read_grid(self.output)))
+        self.assertEqual(
+            len(converted.colors), len(converted.rows[0]) * len(converted.rows) * 6
+        )
+
+        invalid = ascii_conversion.ConversionRequest(
+            converter=self.exe, input_path=self.image, text_output=self.output,
+            charset="balanced", characters="x",
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            invalid.command()
+
+        legacy = ascii_conversion.ConversionRequest(
+            converter=self.exe, input_path=self.image, text_output=self.output,
+            legacy_layout=True,
+        )
+        self.assertIn("--legacy", legacy.command())
+        invalid_layout = ascii_conversion.ConversionRequest(
+            converter=self.exe, input_path=self.image, text_output=self.output,
+            block_size=1, legacy_layout=True,
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            invalid_layout.command()
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_scaled_fifo_input(self):
         os.mkfifo(self.image)
@@ -435,7 +472,7 @@ class PDFTests(unittest.TestCase):
         self.assertEqual({color for _, color in results[2]}, {0x000000})
 
     def test_color_grid_validation_rejects_bad_data(self):
-        from ascii_pdf import read_color_grid
+        from ascii_conversion import read_color_grid
 
         colors = Path(self.tmp.name) / "colors.ppm"
         for data in (b"", b"P6\n2 1\n65535\n" + b"\x00" * 6,

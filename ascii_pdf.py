@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+from ascii_conversion import ConversionRequest, read_conversion_result, read_grid
+
 DEFAULT_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 LEADING = 1.2
 MAX_PAGE_POINTS = 14400
@@ -56,33 +58,6 @@ def parse_margin(value):
     if not math.isfinite(margin) or margin < 0:
         raise argparse.ArgumentTypeError("margin must be a nonnegative number of inches")
     return margin
-
-
-def read_grid(path):
-    data = path.read_bytes()
-    rows = data.split(b"\n")
-    if rows[-1] == b"":
-        rows.pop()
-    if not rows or not rows[0]:
-        raise ValueError("input must contain a nonempty rectangular grid")
-    width = len(rows[0])
-    if any(len(row) != width for row in rows):
-        raise ValueError("input rows must all have the same number of characters")
-    if any(byte < 32 or byte > 126 for row in rows for byte in row):
-        raise ValueError("input must contain only printable ASCII characters and LF line endings")
-    return [row.decode("ascii") for row in rows]
-
-
-def read_color_grid(path, columns, rows):
-    header = f"P6\n{columns} {rows}\n65535\n".encode("ascii")
-    size = columns * rows * 6
-    with path.open("rb") as stream:
-        if stream.read(len(header)) != header:
-            raise ValueError("converter returned an invalid color grid header")
-        data = stream.read(size + 1)
-    if len(data) != size:
-        raise ValueError("converter returned an invalid color grid length")
-    return data
 
 
 def is_pdf_file(path):
@@ -385,22 +360,16 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
             text_path = work_dir / f"page-{index + 1}.txt"
             try:
                 pixmap.save(str(image_path))
-                chosen_block = (
-                    block_size if block_size is not None
-                    else max(1, math.ceil(pixmap.width / TARGET_COLUMNS))
+                request = ConversionRequest(
+                    converter=Path(converter), input_path=image_path, text_output=text_path,
+                    contrast=contrast,
+                    block_size=(block_size if block_size is not None
+                                else max(1, math.ceil(pixmap.width / TARGET_COLUMNS))),
+                    charset=charset, characters=characters, palette=palette, invert=invert,
                 )
-                command = [str(converter), str(image_path), str(text_path), contrast,
-                           "--block-size", str(chosen_block)]
-                if charset is not None:
-                    command.extend(("--charset", charset))
-                if characters is not None:
-                    command.extend(("--characters", characters))
-                if palette is not None:
-                    command.extend(("--palette", str(palette)))
-                if invert:
-                    command.append("--invert")
                 result = subprocess.run(
-                    command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                    request.command(), capture_output=True, text=True, encoding="utf-8",
+                    errors="replace"
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 raise ValueError(f"unable to process PDF page {index + 1}: {exc}") from exc
@@ -410,7 +379,7 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
                     f"ASCII conversion failed for PDF page {index + 1}"
                     + (f": {detail}" if detail else "")
                 )
-            yield read_grid(text_path), page_size
+            yield read_conversion_result(request).rows, page_size
 
 
 def run_converter(command, description):
@@ -685,30 +654,23 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                 store_cached_palette(palette_path, cache_path)
 
         staged_text = work_dir / "image.txt"
-        conversion = [
-            str(converter), str(staged_image), str(staged_text), contrast,
-            "--block-size", str(chosen_block), "--palette", str(palette_path),
-        ]
-        if charset is not None:
-            conversion.extend(("--charset", charset))
-        if characters is not None:
-            conversion.extend(("--characters", characters))
-        if tone_map == "palette-range":
-            conversion.extend(("--tone-map", tone_map))
-        if invert:
-            conversion.append("--invert")
         color_path = work_dir / "colors.ppm"
-        if color_aware:
-            conversion.extend(("--color-grid", str(color_path)))
-        run_converter(conversion, "convert the image to ASCII")
-        converted_rows = read_grid(staged_text)
+        conversion = ConversionRequest(
+            converter=Path(converter), input_path=staged_image, text_output=staged_text,
+            contrast=contrast, block_size=chosen_block, charset=charset,
+            characters=characters, palette=palette_path, tone_map=tone_map,
+            invert=invert, color_output=color_path if color_aware else None,
+        )
+        run_converter(conversion.command(), "convert the image to ASCII")
+        conversion_result = read_conversion_result(conversion)
+        converted_rows = conversion_result.rows
         if (len(converted_rows[0]) != columns or len(converted_rows) != rows):
             raise ValueError(
                 "converter output dimensions differ from image preflight "
                 f"(expected {columns}x{rows}, got {len(converted_rows[0])}x{len(converted_rows)})"
             )
 
-        colors = read_color_grid(color_path, columns, rows) if color_aware else None
+        colors = conversion_result.colors
         staged_pdf = work_dir / "image.pdf"
         render(converted_rows, staged_pdf, font_path, page, margin, palette_path,
                image_mode=True, colors=colors)

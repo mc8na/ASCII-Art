@@ -288,6 +288,11 @@ To add a format, implement a decoder that reads sequentially from the supplied
 stream, initializes image dimensions and maxValue, calls startImage and sends
 each RGB pixel to stagePixel in row order, then register it in the decoders
 table in readImage. The shared luminance and ASCII rendering need no changes.
+Python integrations can use `ascii_conversion.ConversionRequest` to validate
+options and build converter arguments, then
+`ascii_conversion.read_conversion_result` to read the rectangular text grid
+and optional color grid. The existing CLI continues to orchestrate the same
+conversion API.
 
 Run the tests with Python 3, GCC, DejaVu Sans Mono, and the test dependencies:
 python3 -m pip install -r requirements-test.txt
