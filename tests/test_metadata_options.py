@@ -67,11 +67,12 @@ class MetadataOptionTests(unittest.TestCase):
                 self.assertEqual(exc.exception.code, 2)
             with patch.object(sys, "argv", [
                 "ascii_pdf.py", str(image), str(output), "--image",
-                "--auto-orient", "--color-managed",
+                "--auto-orient", "--color-managed", "--verbose",
             ]), patch.object(ascii_pdf, "create_image_pdf") as create:
                 self.assertEqual(ascii_pdf.main(), 0)
             self.assertTrue(create.call_args.kwargs["auto_orient"])
             self.assertTrue(create.call_args.kwargs["color_managed"])
+            self.assertTrue(create.call_args.kwargs["verbose"])
 
 
 class MetadataImagePDFTests(unittest.TestCase):

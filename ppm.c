@@ -1611,15 +1611,22 @@ static bool loadPaletteProfile(const char *filename, PaletteProfile *profile)
     char magic[32];
     unsigned int version, dpi;
     bool valid = fscanf(fp, "%31s %u", magic, &version) == 2 &&
-                 strcmp(magic, "ASCIIART-PALETTE") == 0 &&
-                 (version == 1 || version == 2);
+                 strcmp(magic, "ASCIIART-PALETTE") == 0;
     if (valid && version == 1) {
-        unsigned int fontSize;
-        valid = readProfileInteger(fp, "font_size", &fontSize) && fontSize > 0 &&
-                fontSize <= 1000 &&
-                readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
-                readProfileHash(fp);
-    } else if (valid) {
+        fprintf(stderr,
+                "Palette profile '%s' uses unsupported ASCIIART-PALETTE 1 format. "
+                "Regenerate it with: python3 measure_palette.py --font-size 12 --dpi 300 "
+                "--leading-em 1.2 --header character_palette.h\n",
+                filename);
+        fclose(fp);
+        return false;
+    }
+    if (valid && version != 2) {
+        fprintf(stderr, "Invalid palette profile '%s': expected ASCIIART-PALETTE 2\n", filename);
+        fclose(fp);
+        return false;
+    }
+    if (valid) {
         valid = readProfileNumber(fp, "font_size", 1000) &&
                 readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
                 readProfileHash(fp) && readProfileText(fp, "renderer") &&

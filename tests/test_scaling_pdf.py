@@ -342,6 +342,16 @@ class ScalingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.output.read_bytes(), b"@\n")
 
+    def test_help_groups_options_and_v1_profile_hint_is_documented(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "ascii_pdf.py"), "--help"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shared options:", result.stdout)
+        self.assertIn("raster image options (--image)", result.stdout)
+        self.assertIn("text/PDF layout and conversion options:", result.stdout)
+
     def test_palette_profile_controls_character_set_and_cell_ratio(self):
         self.image_data([[0] * 8 for _ in range(8)])
         profile = ROOT / "character_palette.profile"
