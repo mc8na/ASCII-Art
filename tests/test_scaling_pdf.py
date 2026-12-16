@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 try:
     from pypdf import PdfReader
@@ -85,6 +87,120 @@ class ScalingTests(unittest.TestCase):
         self.image_data([[0], [255], [0], [0], [255]])
         self.assertEqual(self.convert().returncode, 0)
         self.assertEqual(self.output.read_bytes(), b"x\nX\n|\n")
+
+    def test_color_grid_uses_matching_partial_and_fractional_blocks(self):
+        pixels = [
+            [(255, 0, 0), (255, 0, 0), (0, 255, 0)],
+            [(255, 0, 0), (255, 0, 0), (0, 255, 0)],
+            [(0, 0, 255), (0, 0, 255), (255, 255, 255)],
+            [(0, 0, 255), (0, 0, 255), (255, 255, 255)],
+            [(255, 255, 255), (255, 255, 255), (255, 0, 0)],
+        ]
+        self.image.write_bytes(
+            b"P6\n3 5\n255\n" + bytes(component for row in pixels for pixel in row for component in pixel)
+        )
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        result = self.convert("--block-size", "2", "--palette", profile,
+                              "--characters", "@", "--color-grid", colors)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@@\n@@\n")
+        header = b"P6\n2 2\n65535\n"
+        data = colors.read_bytes()
+        self.assertTrue(data.startswith(header))
+        entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
+        coverage = next(int(darkness) for code, darkness, _ in entries if code == "64") / 1_000_000
+        targets = [(2/3, 0, 1/3), (1/3, 1, 1/3),
+                   (2/3, 2/3, 1), (1, 1/3, 1/3)]
+        actual = [int.from_bytes(data[index:index + 2], "big")
+                  for index in range(len(header), len(data), 2)]
+        expected = [round(max(0, min(1, 1 - (1 - channel) / coverage)) * 65535)
+                    for target in targets for channel in target]
+        self.assertEqual(len(actual), len(expected))
+        for value, reference in zip(actual, expected):
+            self.assertLessEqual(abs(value - reference), 1)
+
+    def test_color_grid_normalizes_16_bit_samples(self):
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        results = []
+        for maximum in (255, 65535):
+            sample = maximum // 3
+            data = b"".join(value.to_bytes(1 if maximum == 255 else 2, "big")
+                            for value in (maximum, sample, 0))
+            self.image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + data)
+            result = self.convert("--palette", profile, "--characters", "@",
+                                  "--color-grid", colors)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results.append(colors.read_bytes())
+            colors.unlink()
+        self.assertEqual(results[0], results[1])
+
+    def test_color_grid_joint_matching_against_reference(self):
+        pixels = [(255, 255, 255), (230, 230, 230), (128, 128, 128),
+                  (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255), (240, 190, 160)]
+        self.image.write_bytes(b"P6\n8 1\n255\n" + bytes(value for pixel in pixels for value in pixel))
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        result = self.convert("--palette", profile, "--characters", " .@8",
+                              "--color-grid", colors)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
+        palette = [(chr(int(code)), int(darkness)) for code, darkness, _ in entries
+                   if chr(int(code)) in " .@8"]
+        expected_characters = []
+        expected_colors = []
+        for pixel in pixels:
+            target = [component / 255 for component in pixel]
+            candidates = []
+            for character, darkness in palette:
+                coverage = darkness / 1_000_000
+                ink = [int(max(0, min(1, 1 - (1 - component) / coverage)) * 65535 + 0.5)
+                       if coverage else 0 for component in target]
+                error = math.sqrt(sum((1 - coverage + coverage * value / 65535 - component) ** 2
+                                      for value, component in zip(ink, target)) / 3)
+                candidates.append((character, darkness, ink, error))
+            minimum = min(candidate[3] for candidate in candidates)
+            target_darkness = (1 - sum(weight * component for weight, component in
+                                       zip((0.299, 0.587, 0.114), target))) * 1_000_000
+            selected = min((candidate for candidate in candidates if candidate[3] <= minimum + 1/255),
+                           key=lambda candidate: (abs(candidate[1] - target_darkness),
+                                                  candidate[1], ord(candidate[0])))
+            expected_characters.append(selected[0])
+            expected_colors.extend(selected[2])
+        self.assertEqual(self.output.read_text(encoding="ascii"), "".join(expected_characters) + "\n")
+        data = colors.read_bytes().removeprefix(b"P6\n8 1\n65535\n")
+        actual = [int.from_bytes(data[index:index + 2], "big") for index in range(0, len(data), 2)]
+        self.assertEqual(actual, expected_colors)
+
+    def test_color_grid_respects_preset_character_sets(self):
+        self.image.write_bytes(b"P6\n3 1\n255\n" + bytes((255, 0, 0, 128, 128, 128, 255, 255, 255)))
+        colors = Path(self.tmp.name) / "colors.ppm"
+        profile = ROOT / "character_palette.profile"
+        entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
+        allowed = {"legacy": set("`.-:|+x=X#@"),
+                   "balanced": {chr(int(code)) for code, _, balanced in entries if balanced == "1"}}
+        for charset in ("legacy", "balanced"):
+            result = self.convert("--palette", profile, "--charset", charset, "--color-grid", colors)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(set(self.output.read_text(encoding="ascii").rstrip("\n")) <= allowed[charset])
+            colors.unlink()
+
+    def test_color_grid_validates_private_output_options(self):
+        self.image_data([[0]])
+        self.output.write_bytes(b"keep")
+        colors = Path(self.tmp.name) / "colors.ppm"
+        colors.write_bytes(b"keep")
+        profile = ROOT / "character_palette.profile"
+        for options in (("--color-grid", colors),
+                        ("--palette", profile, "--color-grid", colors, "--invert"),
+                        ("--palette", profile, "--color-grid", colors),
+                        ("--palette", profile, "--color-grid", self.output)):
+            with self.subTest(options=options):
+                result = self.convert(*options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output.read_bytes(), b"keep")
+                self.assertEqual(colors.read_bytes(), b"keep")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_scaled_fifo_input(self):
@@ -175,6 +291,80 @@ class PDFTests(unittest.TestCase):
             f"P6\n{width} {height}\n255\n".encode("ascii")
             + b"\x00\x00\x00" * width * height
         )
+
+    def test_color_aware_pdf_renders_searchable_colored_characters(self):
+        self.input = Path(self.tmp.name) / "colors.ppm"
+        self.output = Path(self.tmp.name) / "colors.pdf"
+        row = bytes([255, 0, 0] * 2 + [255, 255, 255] + [0, 0, 255] * 2)
+        self.input.write_bytes(b"P6\n5 4\n255\n" + row * 4)
+        result = self.convert("--image", "--color-aware", "--converter", str(self.converter),
+                      "--characters", " @", "--block-size", "1", "--font-size", "60")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(rows, ["@@ @@", "@@ @@"])
+        self.assertEqual(PdfReader(self.output).pages[0].extract_text().splitlines(), rows)
+        with fitz.open(self.output) as document:
+            page = document[0]
+            spans = [span for block in page.get_text("dict")["blocks"] if "lines" in block
+                     for line in block["lines"] for span in line["spans"]]
+            self.assertEqual({span["color"] for span in spans if span["text"].strip()},
+                             {0xff0000, 0x0000ff})
+            pixmap = page.get_pixmap(alpha=False)
+            samples = pixmap.samples
+            self.assertTrue(any(samples[index] > 200 and samples[index + 1] < 100 and
+                                samples[index + 2] < 100 for index in range(0, len(samples), 3)))
+            self.assertTrue(any(samples[index] < 100 and samples[index + 1] < 100 and
+                                samples[index + 2] > 200 for index in range(0, len(samples), 3)))
+
+    def test_color_grid_validation_rejects_bad_data(self):
+        from ascii_pdf import read_color_grid
+
+        colors = Path(self.tmp.name) / "colors.ppm"
+        for data in (b"", b"P6\n2 1\n65535\n" + b"\x00" * 6,
+                     b"P6\n1 1\n65535\n" + b"\x00" * 5,
+                     b"P6\n1 1\n65535\n" + b"\x00" * 7):
+            with self.subTest(data=data):
+                colors.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    read_color_grid(colors, 1, 1)
+
+    def test_bad_converter_color_grid_does_not_replace_outputs(self):
+        import ascii_pdf
+
+        self.input = Path(self.tmp.name) / "input.ppm"
+        self.write_black_ppm(self.input, 2, 2)
+        paths = (self.output, self.output.with_suffix(".txt"), self.output.with_suffix(".profile"))
+        for path in paths:
+            path.write_bytes(b"keep")
+        original_run = ascii_pdf.run_converter
+
+        def corrupt_color_grid(command, description):
+            result = original_run(command, description)
+            if "--color-grid" in command:
+                Path(command[command.index("--color-grid") + 1]).write_bytes(b"invalid")
+            return result
+
+        with patch.object(ascii_pdf, "run_converter", side_effect=corrupt_color_grid):
+            with self.assertRaisesRegex(ValueError, "color grid"):
+                ascii_pdf.create_image_pdf(self.input, paths[0], paths[1], paths[2], FONT, (612, 792), 36,
+                                           converter=self.converter, color_aware=True, font_size=12)
+        self.assertTrue(all(path.read_bytes() == b"keep" for path in paths))
+
+    def test_color_aware_rejects_incompatible_options_without_outputs(self):
+        self.input = Path(self.tmp.name) / "input.ppm"
+        self.write_black_ppm(self.input, 2, 2)
+        for option in (("--tone-map", "absolute"), ("--tone-map", "palette-range"),
+                       ("--contrast", "1"), ("--invert",)):
+            with self.subTest(option=option):
+                result = self.convert("--image", "--color-aware", *option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"--color-aware", result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.output.with_suffix(".txt").exists())
+                self.assertFalse(self.output.with_suffix(".profile").exists())
+        result = self.convert("--color-aware")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"requires --image", result.stderr)
 
     def test_image_workflow_writes_a_locked_text_pdf_and_profile(self):
         self.input = Path(self.tmp.name) / "image.ppm"

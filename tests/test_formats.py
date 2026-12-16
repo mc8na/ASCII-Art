@@ -135,6 +135,28 @@ class FormatTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.output.read_bytes(), expected)
 
+    def test_color_grid_png_alpha_matches_composited_16bit_ppm(self):
+        samples = [(100, 40000, 65535, 32768), (32512, 32512, 32512, 65535),
+                   (65535, 0, 17000, 0)]
+        rows = [[b"".join(struct.pack(">H", value) for value in pixel) for pixel in samples]]
+        image = png(3, 1, 16, 6, rows)
+        composite = [[(value * pixel[3] + 65535 * (65535 - pixel[3]) + 32767) // 65535
+                      for value in pixel[:3]] for pixel in samples]
+        ppm = b"P6\n3 1\n65535\n" + b"".join(
+            struct.pack(">H", value) for pixel in composite for value in pixel)
+        colors = self.directory / "colors.ppm"
+        results = []
+        for data in (ppm, image):
+            self.image.write_bytes(data)
+            result = subprocess.run(
+                [str(self.exe), str(self.image), str(self.output), "0", "--palette",
+                 str(ROOT / "character_palette.profile"), "--color-grid", str(colors)],
+                capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results.append((self.output.read_bytes(), colors.read_bytes()))
+            colors.unlink()
+        self.assertEqual(results[0], results[1])
+
     def test_jpeg_baseline_progressive_and_cmyk(self):
         for kind in ("gray", "rgb", "cmyk"):
             for progressive in (False, True):

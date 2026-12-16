@@ -34,6 +34,8 @@ typedef struct {
     uint32_t minLuminance, maxLuminance;
     struct stat inputStat;
     FILE *luminance;
+    FILE *rgb;
+    bool colorAware;
 } Image;
 
 typedef struct {
@@ -135,6 +137,13 @@ static bool startImage(Image *img)
         fprintf(stderr, "Unable to create temporary image data: %s\n", strerror(errno));
         return false;
     }
+    if (img->colorAware) {
+        img->rgb = tmpfile();
+        if (!img->rgb) {
+            fprintf(stderr, "Unable to create temporary color data: %s\n", strerror(errno));
+            return false;
+        }
+    }
     img->minLuminance = UINT32_MAX;
     img->maxLuminance = 0;
     return true;
@@ -150,6 +159,13 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
     if (fwrite(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
         fprintf(stderr, "Error writing temporary image data\n");
         return false;
+    }
+    if (img->colorAware) {
+        uint16_t rgb[3] = {(uint16_t)r, (uint16_t)g, (uint16_t)b};
+        if (fwrite(rgb, sizeof(rgb), 1, img->rgb) != 1) {
+            fprintf(stderr, "Error writing temporary color data\n");
+            return false;
+        }
     }
     return true;
 }
@@ -250,6 +266,10 @@ decoded:
     }
     if (fseek(img->luminance, 0, SEEK_SET) != 0) {
         fprintf(stderr, "Error seeking temporary image data\n");
+        goto done;
+    }
+    if (img->rgb && fseek(img->rgb, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "Error seeking temporary color data\n");
         goto done;
     }
     success = true;
@@ -692,10 +712,94 @@ static bool scaledDimensions(size_t width, size_t height, size_t block,
     return true;
 }
 
+static bool readColorBlockRow(Image *img, size_t block, size_t columns,
+                              size_t blockRow, long double *row)
+{
+    memset(row, 0, columns * 3 * sizeof(*row));
+    size_t first = blockRow * block;
+    size_t rows = img->height - first < block ? img->height - first : block;
+    for (size_t y = 0; y < rows; ++y) {
+        for (size_t x = 0; x < img->width; ++x) {
+            uint16_t rgb[3];
+            if (fread(rgb, sizeof(rgb), 1, img->rgb) != 1) {
+                fprintf(stderr, "Error reading temporary color data\n");
+                return false;
+            }
+            for (size_t channel = 0; channel < 3; ++channel)
+                row[3 * (x / block) + channel] += rgb[channel];
+        }
+    }
+    for (size_t x = 0; x < columns; ++x) {
+        size_t firstColumn = x * block;
+        size_t width = img->width - firstColumn < block ? img->width - firstColumn : block;
+        for (size_t channel = 0; channel < 3; ++channel)
+            row[3 * x + channel] /= (long double)rows * width * img->maxValue;
+    }
+    return true;
+}
+
+static long double colorError(const long double *target, uint32_t darkness,
+                              uint16_t *ink)
+{
+    long double coverage = (long double)darkness / CHARACTER_PALETTE_MAX_DARKNESS;
+    long double error = 0;
+    for (size_t channel = 0; channel < 3; ++channel) {
+        long double component = coverage > 0 ? 1 - (1 - target[channel]) / coverage : 0;
+        if (component < 0)
+            component = 0;
+        if (component > 1)
+            component = 1;
+        ink[channel] = (uint16_t)(component * 65535 + 0.5L);
+        long double predicted = 1 - coverage + coverage * ink[channel] / 65535;
+        long double difference = predicted - target[channel];
+        error += difference * difference;
+    }
+    return error;
+}
+
+static unsigned char selectColorCharacter(const long double *target,
+                                           const CharacterPaletteEntry *palette,
+                                           size_t paletteCount, uint16_t *ink)
+{
+    long double errors[PRINTABLE_ASCII_COUNT];
+    long double minimum = LDBL_MAX;
+    uint16_t candidateInk[3];
+    for (size_t index = 0; index < paletteCount; ++index) {
+        errors[index] = colorError(target, palette[index].darkness, candidateInk);
+        if (errors[index] < minimum)
+            minimum = errors[index];
+    }
+    long double targetDarkness = (1 - (299 * target[0] + 587 * target[1] +
+                                        114 * target[2]) / 1000) *
+                                 CHARACTER_PALETTE_MAX_DARKNESS;
+    long double toleranceSquared = 3.0L / (255 * 255);
+    long double bestDistance = LDBL_MAX;
+    size_t best = 0;
+    for (size_t index = 0; index < paletteCount; ++index) {
+        long double excess = errors[index] - minimum - toleranceSquared;
+        if (excess > 0 && excess * excess > 4 * minimum * toleranceSquared)
+            continue;
+        long double distance = palette[index].darkness - targetDarkness;
+        if (distance < 0)
+            distance = -distance;
+        if (distance < bestDistance ||
+            (distance == bestDistance &&
+             (palette[index].darkness < palette[best].darkness ||
+              (palette[index].darkness == palette[best].darkness &&
+               palette[index].character < palette[best].character)))) {
+            best = index;
+            bestDistance = distance;
+        }
+    }
+    colorError(target, palette[best].darkness, ink);
+    return palette[best].character;
+}
+
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                               const ToneMapping *tone, size_t block, bool legacyPalette,
                               const CharacterPaletteEntry *palette, size_t paletteCount,
-                              long double rowRatio, const unsigned char *inverted)
+                              long double rowRatio, const unsigned char *inverted,
+                              FILE *colors)
 {
     size_t columns, rows;
     if (!scaledDimensions(img->width, img->height, block, rowRatio, &columns, &rows)) {
@@ -703,25 +807,33 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
         return false;
     }
     size_t blockRows = 1 + (img->height - 1) / block;
-    if (columns > SIZE_MAX / sizeof(long double)) {
+    if (columns > SIZE_MAX / ((colors ? 3 : 1) * sizeof(long double))) {
         fprintf(stderr, "Image row is too large\n");
         return false;
     }
     long double *source = calloc(columns, sizeof(*source));
     long double *result = calloc(columns, sizeof(*result));
-    if (!source || !result) {
+    long double *colorSource = colors ? calloc(columns * 3, sizeof(*colorSource)) : NULL;
+    long double *colorResult = colors ? calloc(columns * 3, sizeof(*colorResult)) : NULL;
+    if (!source || !result || (colors && (!colorSource || !colorResult))) {
         fprintf(stderr, "Unable to allocate image row\n");
         free(source);
         free(result);
+        free(colorSource);
+        free(colorResult);
         return false;
     }
 
     size_t nextRow = 0;
     bool success = false;
+    if (colors && fprintf(colors, "P6\n%zu %zu\n65535\n", columns, rows) < 0)
+        goto done;
     for (size_t y = 0; y < rows; ++y) {
         long double start = (long double)y * blockRows / rows;
         long double end = (long double)(y + 1) * blockRows / rows;
         memset(result, 0, columns * sizeof(*result));
+        if (colors)
+            memset(colorResult, 0, columns * 3 * sizeof(*colorResult));
         size_t first = (size_t)start;
         size_t last = (size_t)end;
         if (last >= blockRows)
@@ -734,10 +846,15 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
             if (r >= nextRow) {
                 if (!readBlockRow(img, block, columns, r, source))
                     goto done;
+                if (colors && !readColorBlockRow(img, block, columns, r, colorSource))
+                    goto done;
                 nextRow = r + 1;
             }
             for (size_t x = 0; x < columns; ++x)
                 result[x] += source[x] * (right - left);
+            if (colors)
+                for (size_t component = 0; component < columns * 3; ++component)
+                    colorResult[component] += colorSource[component] * (right - left);
         }
         for (size_t x = 0; x < columns; ++x) {
             long double value = result[x] / (end - start);
@@ -746,7 +863,22 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
             if (value > tone->high)
                 value = tone->high;
             unsigned char character;
-            if (legacyPalette) {
+            if (colors) {
+                long double target[3];
+                uint16_t ink[3];
+                unsigned char bytes[6];
+                for (size_t channel = 0; channel < 3; ++channel)
+                    target[channel] = colorResult[3 * x + channel] / (end - start);
+                character = selectColorCharacter(target, palette, paletteCount, ink);
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    bytes[2 * channel] = (unsigned char)(ink[channel] >> 8);
+                    bytes[2 * channel + 1] = (unsigned char)ink[channel];
+                }
+                if (fwrite(bytes, sizeof(bytes), 1, colors) != 1) {
+                    fprintf(stderr, "Error writing temporary color grid\n");
+                    goto done;
+                }
+            } else if (legacyPalette) {
                 long double scaled = 10 * (value - tone->low) / (tone->high - tone->low);
                 scaled += 64 * LDBL_EPSILON * (1 + scaled);
                 if (scaled > 10)
@@ -775,13 +907,15 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
 done:
     free(source);
     free(result);
+    free(colorSource);
+    free(colorResult);
     return success;
 }
 
 static bool writeImage(const char *filename, Image *img, bool contrast, bool paletteRange,
                        bool legacy, size_t block, bool legacyPalette,
                        const CharacterPaletteEntry *palette, size_t paletteCount,
-                       long double rowRatio, const unsigned char *inverted)
+                       long double rowRatio, const unsigned char *inverted, FILE *colors)
 {
     struct stat outputStat;
     bool exists = lstat(filename, &outputStat) == 0;
@@ -871,7 +1005,7 @@ static bool writeImage(const char *filename, Image *img, bool contrast, bool pal
     success = legacy ? writeLegacyPixels(fp, filename, img, &tone, legacyPalette,
                                          palette, paletteCount, inverted) :
                        writeScaledPixels(fp, filename, img, &tone, block, legacyPalette,
-                                         palette, paletteCount, rowRatio, inverted);
+                                         palette, paletteCount, rowRatio, inverted, colors);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -1209,6 +1343,7 @@ int main(int argc, char *argv[])
     const char *charset = "legacy";
     const char *customCharacters = NULL;
     const char *paletteFilename = NULL;
+    const char *colorFilename = NULL;
     for (int i = 4; i < argc; ++i) {
         if (strcmp(argv[i], "--legacy") == 0 && !legacy) {
             legacy = true;
@@ -1237,6 +1372,8 @@ int main(int argc, char *argv[])
         } else if (strcmp(argv[i], "--palette") == 0 && !paletteSpecified && i + 1 < argc) {
             paletteFilename = argv[++i];
             paletteSpecified = true;
+        } else if (strcmp(argv[i], "--color-grid") == 0 && !colorFilename && i + 1 < argc) {
+            colorFilename = argv[++i];
         } else if (strcmp(argv[i], "--tone-map") == 0 && !toneSpecified && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "palette-range") == 0)
@@ -1257,6 +1394,11 @@ int main(int argc, char *argv[])
     }
     if (charsetSpecified && charactersSpecified) {
         fprintf(stderr, "--charset and --characters cannot be combined\n");
+        return 1;
+    }
+    if (colorFilename && (!paletteSpecified || legacy || invert || toneSpecified ||
+                          argv[3][0] != '0' || strcmp(colorFilename, argv[2]) == 0)) {
+        fprintf(stderr, "--color-grid requires a palette and unmodified image tones\n");
         return 1;
     }
 
@@ -1286,7 +1428,7 @@ int main(int argc, char *argv[])
                       balanced, balancedCount, &legacyPalette, &palette,
                       &paletteCount, customPalette))
         return 1;
-    if (paletteRange && legacyPalette &&
+    if ((paletteRange || colorFilename) && legacyPalette &&
         !buildPalette(charset, legacyCharacters, measured, measuredCount,
                       balanced, balancedCount, &legacyPalette, &palette,
                       &paletteCount, customPalette))
@@ -1296,14 +1438,41 @@ int main(int argc, char *argv[])
     if (invert)
         buildInvertedPalette(legacyPalette, palette, paletteCount, inverted);
 
-    Image img = {0};
+    Image img = {.colorAware = colorFilename != NULL};
     bool success = readImage(argv[1], &img);
+    FILE *colors = NULL;
+    bool colorCreated = false;
+    if (success && colorFilename) {
+        int fd = open(colorFilename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            fprintf(stderr, "Unable to create color grid '%s': %s\n", colorFilename, strerror(errno));
+            success = false;
+        } else {
+            colorCreated = true;
+            colors = fdopen(fd, "wb");
+            if (!colors) {
+                fprintf(stderr, "Unable to open color grid '%s': %s\n", colorFilename, strerror(errno));
+                close(fd);
+                success = false;
+            }
+        }
+    }
     if (success)
         success = writeImage(argv[2], &img, argv[3][0] == '1', paletteRange, legacy, block,
                              legacyPalette, palette, paletteCount, rowRatio,
-                             invert ? inverted : NULL);
+                             invert ? inverted : NULL, colors);
+    if (colors && fclose(colors) != 0) {
+        fprintf(stderr, "Error closing color grid '%s'\n", colorFilename);
+        success = false;
+    }
+    if (!success && colorCreated && unlink(colorFilename) != 0)
+        fprintf(stderr, "Unable to remove color grid '%s': %s\n", colorFilename, strerror(errno));
     if (img.luminance && fclose(img.luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
+        success = false;
+    }
+    if (img.rgb && fclose(img.rgb) != 0) {
+        fprintf(stderr, "Error closing temporary color data\n");
         success = false;
     }
     return success ? 0 : 1;

@@ -73,6 +73,18 @@ def read_grid(path):
     return [row.decode("ascii") for row in rows]
 
 
+def read_color_grid(path, columns, rows):
+    header = f"P6\n{columns} {rows}\n65535\n".encode("ascii")
+    size = columns * rows * 6
+    with path.open("rb") as stream:
+        if stream.read(len(header)) != header:
+            raise ValueError("converter returned an invalid color grid header")
+        data = stream.read(size + 1)
+    if len(data) != size:
+        raise ValueError("converter returned an invalid color grid length")
+    return data
+
+
 def is_pdf_file(path):
     with path.open("rb") as stream:
         return b"%PDF-" in stream.read(1024)
@@ -194,7 +206,7 @@ def grid_fit_size(rows, font, page, margin, leading=LEADING):
 
 
 def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=None,
-              image_mode=False):
+              image_mode=False, colors=None):
     advance = font.face.charWidths[ord("M")] / 1000
     x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
     left = max(0, -x_min)
@@ -218,17 +230,41 @@ def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=Non
     x = (page[0] - width_units * size) / 2 + left * size
     baseline = (page[1] + height_units * size) / 2 - y_max * size
     pdf.setPageSize(page)
+    if colors is not None:
+        if len(colors) != len(rows) * len(rows[0]) * 6:
+            raise ValueError("color grid dimensions do not match the text grid")
+        pdf.setFillColorRGB(1, 1, 1)
+        pdf.rect(0, 0, page[0], page[1], stroke=0, fill=1)
+        pdf.setFillColorRGB(0, 0, 0)
     pdf.setFont("ASCIIArtMono", size)
-    for row in rows:
+    for row_index, row in enumerate(rows):
         text = pdf.beginText(x, baseline)
         text.setFont("ASCIIArtMono", size)
-        text.textOut(row)
+        if colors is None:
+            text.textOut(row)
+        else:
+            start = 0
+            while start < len(row):
+                offset = (row_index * len(row) + start) * 6
+                color = colors[offset:offset + 6]
+                end = start + 1
+                while end < len(row):
+                    next_offset = (row_index * len(row) + end) * 6
+                    if colors[next_offset:next_offset + 6] != color:
+                        break
+                    end += 1
+                red, green, blue = (int.from_bytes(color[index:index + 2], "big") / 65535
+                                    for index in (0, 2, 4))
+                text.setFillColorRGB(red, green, blue)
+                text.textOut(row[start:end])
+                start = end
         pdf.drawText(text)
         baseline -= leading * size
     pdf.showPage()
 
 
-def render(rows, output, font_path, page, margin, palette_path=None, *, image_mode=False):
+def render(rows, output, font_path, page, margin, palette_path=None, *, image_mode=False,
+           colors=None):
     canvas, font = load_pdf_backend(font_path)
     profile = validate_palette_font(font, font_path, palette_path) if palette_path else None
     pdf = canvas.Canvas(str(output) if isinstance(output, Path) else output, pagesize=page)
@@ -237,6 +273,7 @@ def render(rows, output, font_path, page, margin, palette_path=None, *, image_mo
         leading=profile.leading if profile else LEADING,
         locked_size=profile.font_size if profile else None,
         image_mode=image_mode,
+        colors=colors,
     )
     pdf.save()
 
@@ -424,8 +461,8 @@ def commit_output(source, destination):
 def create_image_pdf(input_path, output_path, text_path, profile_path, font_path,
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
-                     font_size=None, leading_override=None, tone_map="palette-range",
-                     invert=False):
+                     font_size=None, leading_override=None, tone_map=None,
+                     invert=False, color_aware=False):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -438,8 +475,12 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
         raise ValueError("target font size must be greater than 0 and at most 1000 pt")
     if block_size is not None and block_size <= 0:
         raise ValueError("block size must be positive")
-    if tone_map not in ("absolute", "palette-range"):
+    if color_aware and (tone_map is not None or contrast != "0" or invert):
+        raise ValueError("--color-aware cannot be combined with --tone-map, --contrast 1, or --invert")
+    if tone_map is not None and tone_map not in ("absolute", "palette-range"):
         raise ValueError("tone map must be absolute or palette-range")
+    if tone_map is None and not color_aware:
+        tone_map = "palette-range"
 
     _, font = load_pdf_backend(font_path)
     leading, metric_source = font_leading(font_path, leading_override)
@@ -515,6 +556,9 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             conversion.extend(("--tone-map", tone_map))
         if invert:
             conversion.append("--invert")
+        color_path = work_dir / "colors.ppm"
+        if color_aware:
+            conversion.extend(("--color-grid", str(color_path)))
         run_converter(conversion, "convert the image to ASCII")
         converted_rows = read_grid(staged_text)
         if (len(converted_rows[0]) != columns or len(converted_rows) != rows):
@@ -523,8 +567,10 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                 f"(expected {columns}x{rows}, got {len(converted_rows[0])}x{len(converted_rows)})"
             )
 
+        colors = read_color_grid(color_path, columns, rows) if color_aware else None
         staged_pdf = work_dir / "image.pdf"
-        render(converted_rows, staged_pdf, font_path, page, margin, palette_path, image_mode=True)
+        render(converted_rows, staged_pdf, font_path, page, margin, palette_path,
+               image_mode=True, colors=colors)
         commit_sources = (
             (staged_text, text_path),
             (palette_path, profile_path),
@@ -581,6 +627,8 @@ def main():
                         help="monospaced TTF font path")
     parser.add_argument("--image", action="store_true",
                         help="convert a raster image to a measured ASCII grid and matching PDF")
+    parser.add_argument("--color-aware", action="store_true",
+                        help="image mode: jointly select glyphs and ink colors on white")
     parser.add_argument("--page-size", type=parse_page, default=None,
                         help="Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
     parser.add_argument("--landscape", action="store_true",
@@ -624,6 +672,10 @@ def main():
             parser.error(f"--dpi must be between 1 and {'1200' if args.image else '600'}")
         if args.charset is not None and args.characters is not None:
             parser.error("--charset and --characters cannot be combined")
+        if args.color_aware and not args.image:
+            parser.error("--color-aware requires --image")
+        if args.color_aware and (args.tone_map is not None or args.contrast != "0" or args.invert):
+            parser.error("--color-aware cannot be combined with --tone-map, --contrast 1, or --invert")
         if args.image:
             if is_pdf:
                 parser.error("--image cannot be used with PDF input")
@@ -647,8 +699,9 @@ def main():
                 charset=args.charset, characters=args.characters,
                 font_size=args.font_size,
                 leading_override=args.leading_em,
-                tone_map=args.tone_map if args.tone_map is not None else "palette-range",
+                tone_map=args.tone_map,
                 invert=args.invert,
+                color_aware=args.color_aware,
             )
             return 0
         if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \

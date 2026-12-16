@@ -186,6 +186,25 @@ the smaller grid at a larger size, for example:
 
 python3 ascii_pdf.py photo.png reduced.pdf --image --block-size 2
 
+For color-aware ASCII art on white, use:
+
+python3 ascii_pdf.py photo.png colored.pdf --image --color-aware --block-size 2
+
+This mode averages original RGB samples over the same image regions used for
+the character grid, then jointly selects each glyph and its ink color using
+the measured glyph coverage. It favors the source brightness when several
+choices have nearly equal color error. The selected character set still
+applies. Colors are approximations: white gaps between glyph strokes limit
+how closely dark or saturated image regions can be reproduced. Measurement
+assumes a repeated glyph and cannot perfectly predict neighboring glyphs or
+all PDF viewers and printers. Embedded color profiles are not applied.
+
+`--color-aware` requires `--image` and cannot be combined with `--tone-map`,
+`--contrast 1`, or `--invert`; it matches the original colors instead of
+altering their tones. The PDF contains colored, selectable text. The usual
+text grid and palette profile are still written, but do not store colors:
+re-rendering them produces a monochrome PDF.
+
 The workflow warns when the fitted font size is below 4 pt. If `--font-size`
 is explicitly supplied without `--block-size`, it instead selects the smallest
 block that fits at that target size, as before. When both are supplied, the
