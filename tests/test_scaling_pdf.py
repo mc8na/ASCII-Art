@@ -34,7 +34,7 @@ class ScalingTests(unittest.TestCase):
         cls.exe = Path(cls.build.name) / "converter"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg",
-                        "-lwebp"],
+                        "-lwebpdemux", "-lwebp", "-llcms2", "-lexif"],
                        check=True)
 
     def setUp(self):
@@ -400,7 +400,7 @@ class PDFTests(unittest.TestCase):
         cls.converter = Path(cls.build.name) / "ppm-ascii"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), "-lpng",
-                        "-ljpeg", "-lwebp"], check=True)
+                        "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif"], check=True)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -5,13 +5,21 @@ line spacing. P6 supports maximum sample values from 1 to
 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
 images are not supported.
 
-Build on a POSIX system with GCC and the libpng, libjpeg, and libwebp
-development packages (for example, libpng-dev, libjpeg-dev, and libwebp-dev
-on Debian/Ubuntu):
-gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
+Build on a POSIX system with GCC and the libpng, libjpeg, libwebp, libexif,
+and Little CMS development packages (for example, libpng-dev, libjpeg-dev,
+libwebp-dev, libexif-dev, and liblcms2-dev on Debian/Ubuntu):
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
 
 Run:
-./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert]
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert] [--auto-orient] [--color-managed]
+
+`--auto-orient` applies EXIF orientation, including mirrored orientations, to
+JPEG, PNG eXIf, and WebP before scaling and glyph selection.
+`--color-managed` converts supported embedded ICC profiles to sRGB before
+brightness and color matching. For PNG without an ICC profile it uses sRGB
+or gAMA metadata when present. Color conversion precedes alpha compositing
+over white. Untagged images keep their existing interpretation. Both options
+are off by default; P6 PPM has no such metadata.
 
 Aspect-corrected vertical row reduction is always applied. By default, each
 pixel starts as one 1x1 block. `--block-size N` averages NxN blocks first,
@@ -232,7 +240,8 @@ the input colors directly but can map dark or saturated colors to the same
 black ink. Colors are approximations: white gaps between glyph strokes limit
 how closely dark or saturated image regions can be reproduced. Measurement
 assumes a repeated glyph and cannot perfectly predict neighboring glyphs or
-all PDF viewers and printers. Embedded color profiles are not applied.
+all PDF viewers and printers. Use `--color-managed` to apply supported
+embedded color metadata.
 
 `--color-aware` requires `--image` and cannot be combined with `--contrast 1`.
 It matches the input colors, or their negatives with `--invert`, using the
@@ -277,8 +286,11 @@ JPEG supports grayscale, color, progressive, and CMYK/YCCK where libjpeg
 supports them. Lossy JPEG encoding may change pixel values.
 WebP supports still images, including alpha composited over white; animated
 WebP images are rejected. Lossy WebP encoding may change pixel values.
-EXIF orientation and embedded color profiles are ignored: pixels are rendered
-in stored orientation and sample space, without gamma correction.
+Without `--auto-orient` or `--color-managed`, pixels are rendered in stored
+orientation and sample space, without gamma correction. The same options work
+with `ascii_pdf.py --image`; they do not alter the PDF-page rasterization path.
+Malformed or unsupported metadata is reported when the corresponding option
+is requested.
 
 Input and output must not refer to the same file. Output symlinks are
 rejected. Regular output files are replaced atomically, retaining their
@@ -289,7 +301,8 @@ are reported with a nonzero exit status.
 
 PPM, non-interlaced PNG, and baseline JPEG use memory bounded by image width,
 and temporary disk storage proportional to the number of pixels, in addition
-to the output file. Interlaced PNG also uses a temporary raster on disk.
+to the output file. Auto-orientation may require random access to that temporary
+storage. Interlaced PNG also uses a temporary raster on disk.
 Progressive and other multi-scan JPEGs may require memory proportional to the
 image size inside libjpeg. Allocation and temporary-storage failures are
 reported as errors. Input can be a FIFO; it is opened once and never rewound.

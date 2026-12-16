@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <float.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -16,6 +17,11 @@
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
+#include <webp/demux.h>
+#include <lcms2.h>
+#include <libexif/exif-data.h>
+#include <libexif/exif-entry.h>
+#include <libexif/exif-utils.h>
 
 #include "character_palette.h"
 
@@ -35,7 +41,18 @@ typedef struct {
     FILE *rgb;
     bool colorAware;
     bool invert;
+    bool autoOrient;
+    bool colorManaged;
+    unsigned int orientation;
+    size_t sourceWidth, sourceHeight;
 } Image;
+
+typedef struct {
+    cmsHPROFILE input;
+    cmsHPROFILE output;
+    cmsHTRANSFORM transform8;
+    cmsHTRANSFORM transform16;
+} ColorTransform;
 
 typedef struct {
     CharacterPaletteEntry measured[PRINTABLE_ASCII_COUNT];
@@ -181,6 +198,240 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
     return true;
 }
 
+    static bool stagePixelAt(Image *img, size_t x, size_t y,
+                             uint32_t r, uint32_t g, uint32_t b)
+    {
+        size_t outputX = x, outputY = y;
+        if (img->autoOrient && img->orientation != 1) {
+            switch (img->orientation) {
+            case 2: outputX = img->sourceWidth - 1 - x; break;
+            case 3:
+                outputX = img->sourceWidth - 1 - x;
+                outputY = img->sourceHeight - 1 - y;
+                break;
+            case 4: outputY = img->sourceHeight - 1 - y; break;
+            case 5: outputX = y; outputY = x; break;
+            case 6: outputX = img->sourceHeight - 1 - y; outputY = x; break;
+            case 7:
+                outputX = img->sourceHeight - 1 - y;
+                outputY = img->sourceWidth - 1 - x;
+                break;
+            case 8: outputX = y; outputY = img->sourceWidth - 1 - x; break;
+            default: break;
+            }
+        }
+        size_t index = outputY * img->width + outputX;
+        if (img->autoOrient && img->orientation != 1) {
+            if (index > (size_t)INT64_MAX / sizeof(uint32_t) ||
+                fseeko(img->luminance, (off_t)(index * sizeof(uint32_t)), SEEK_SET) != 0) {
+                fprintf(stderr, "Error seeking temporary image data\n");
+                return false;
+            }
+        }
+        if (img->invert) {
+            r = (uint32_t)img->maxValue - r;
+            g = (uint32_t)img->maxValue - g;
+            b = (uint32_t)img->maxValue - b;
+        }
+        uint32_t luminance = 299u * r + 587u * g + 114u * b;
+        if (luminance < img->minLuminance)
+            img->minLuminance = luminance;
+        if (luminance > img->maxLuminance)
+            img->maxLuminance = luminance;
+        if (fwrite(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
+            fprintf(stderr, "Error writing temporary image data\n");
+            return false;
+        }
+        if (img->colorAware) {
+            if (img->autoOrient && img->orientation != 1 &&
+                (index > (size_t)INT64_MAX / (3 * sizeof(uint16_t)) ||
+                 fseeko(img->rgb, (off_t)(index * 3 * sizeof(uint16_t)), SEEK_SET) != 0)) {
+                fprintf(stderr, "Error seeking temporary color data\n");
+                return false;
+            }
+            uint16_t rgb[3] = {(uint16_t)r, (uint16_t)g, (uint16_t)b};
+            if (fwrite(rgb, sizeof(rgb), 1, img->rgb) != 1) {
+                fprintf(stderr, "Error writing temporary color data\n");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool prepareOrientation(Image *img)
+    {
+        img->sourceWidth = img->width;
+        img->sourceHeight = img->height;
+        if (!img->autoOrient || img->orientation < 5)
+            return true;
+        img->width = img->sourceHeight;
+        img->height = img->sourceWidth;
+        return true;
+    }
+
+    static void closeColorTransform(ColorTransform *color)
+    {
+        if (color->transform8)
+            cmsDeleteTransform(color->transform8);
+        if (color->transform16)
+            cmsDeleteTransform(color->transform16);
+        if (color->input)
+            cmsCloseProfile(color->input);
+        if (color->output)
+            cmsCloseProfile(color->output);
+        memset(color, 0, sizeof(*color));
+    }
+
+    static bool startColorTransform(ColorTransform *color, const void *profile, size_t size)
+    {
+        color->input = profile ? cmsOpenProfileFromMem(profile, (cmsUInt32Number)size) :
+                                 cmsCreate_sRGBProfile();
+        color->output = cmsCreate_sRGBProfile();
+        if (!color->input || !color->output) {
+            fprintf(stderr, "Invalid embedded ICC profile\n");
+            closeColorTransform(color);
+            return false;
+        }
+        if (cmsGetColorSpace(color->input) != cmsSigRgbData) {
+            fprintf(stderr, "Unsupported ICC profile color space; RGB profiles are required\n");
+            closeColorTransform(color);
+            return false;
+        }
+        color->transform8 = cmsCreateTransform(color->input, TYPE_RGB_8, color->output,
+                                               TYPE_RGB_8, INTENT_RELATIVE_COLORIMETRIC, 0);
+        color->transform16 = cmsCreateTransform(color->input, TYPE_RGB_16, color->output,
+                                                TYPE_RGB_16, INTENT_RELATIVE_COLORIMETRIC, 0);
+        if (!color->transform8 || !color->transform16) {
+            fprintf(stderr, "Unable to initialize ICC color conversion\n");
+            closeColorTransform(color);
+            return false;
+        }
+        return true;
+    }
+
+    static void transformPixel8(const ColorTransform *color, uint32_t rgb[3])
+    {
+        if (color->transform8) {
+            unsigned char input[3] = {(unsigned char)rgb[0], (unsigned char)rgb[1],
+                                      (unsigned char)rgb[2]};
+            unsigned char output[3];
+            cmsDoTransform(color->transform8, input, output, 1);
+            for (size_t c = 0; c < 3; ++c)
+                rgb[c] = output[c];
+        }
+    }
+
+    static void transformPixel16(const ColorTransform *color, uint32_t rgb[3])
+    {
+        if (color->transform16) {
+            uint16_t input[3] = {(uint16_t)rgb[0], (uint16_t)rgb[1], (uint16_t)rgb[2]};
+            uint16_t output[3];
+            cmsDoTransform(color->transform16, input, output, 1);
+            for (size_t c = 0; c < 3; ++c)
+                rgb[c] = output[c];
+        }
+    }
+
+    static bool exifOrientation(const unsigned char *data, size_t size, unsigned int *orientation)
+    {
+        if (size < 8 || size > 16u * 1024u * 1024u)
+            return false;
+        bool little;
+        if (data[0] == 'I' && data[1] == 'I')
+            little = true;
+        else if (data[0] == 'M' && data[1] == 'M')
+            little = false;
+        else
+            return false;
+    #define TIFF16(offset) (little ? ((uint16_t)data[(offset)] | ((uint16_t)data[(offset) + 1] << 8)) : \
+                                  (((uint16_t)data[(offset)] << 8) | data[(offset) + 1]))
+    #define TIFF32(offset) (little ? ((uint32_t)TIFF16(offset) | ((uint32_t)TIFF16((offset) + 2) << 16)) : \
+                                  (((uint32_t)TIFF16(offset) << 16) | TIFF16((offset) + 2)))
+        if (TIFF16(2) != 42)
+            return false;
+        uint32_t ifd = TIFF32(4);
+        if (ifd > size - 2)
+            return false;
+        uint16_t entries = TIFF16(ifd);
+        if ((size_t)entries > (size - (size_t)ifd - 2) / 12)
+            return false;
+        *orientation = 1;
+        bool hasOrientation = false;
+        for (size_t i = 0; i < entries; ++i) {
+            size_t entry = (size_t)ifd + 2 + i * 12;
+            if (TIFF16(entry) == 0x0112) {
+                if (TIFF16(entry + 2) != 3 || TIFF32(entry + 4) != 1)
+                    return false;
+                hasOrientation = true;
+            }
+        }
+    #undef TIFF16
+    #undef TIFF32
+        if (hasOrientation) {
+            if (size > UINT_MAX - 6)
+                return false;
+            unsigned char *payload = malloc(size + 6);
+            if (!payload)
+                return false;
+            memcpy(payload, "Exif\0\0", 6);
+            memcpy(payload + 6, data, size);
+            ExifData *exif = exif_data_new_from_data(payload, (unsigned int)(size + 6));
+            free(payload);
+            if (!exif)
+                return false;
+            ExifEntry *entry = exif_content_get_entry(exif->ifd[EXIF_IFD_0],
+                                                       EXIF_TAG_ORIENTATION);
+            if (!entry || entry->format != EXIF_FORMAT_SHORT || entry->components != 1 ||
+                entry->size < 2) {
+                exif_data_unref(exif);
+                return false;
+            }
+            unsigned int value = exif_get_short(entry->data,
+                                                 exif_data_get_byte_order(exif));
+            exif_data_unref(exif);
+            if (value < 1 || value > 8)
+                return false;
+            *orientation = value;
+        }
+        return true;
+    }
+static cmsHPROFILE gammaProfile(double gamma, const cmsCIExyY *whitePoint,
+                                const cmsCIExyYTRIPLE *chromaticities)
+{
+    if (!(gamma > 0.0) || gamma > 10.0)
+        return NULL;
+    cmsCIExyY defaultWhite = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE defaultPrimaries = {
+        {0.6400, 0.3300, 1.0}, {0.3000, 0.6000, 1.0}, {0.1500, 0.0600, 1.0}
+    };
+    if (!whitePoint)
+        whitePoint = &defaultWhite;
+    if (!chromaticities)
+        chromaticities = &defaultPrimaries;
+    const cmsCIExyY *points[] = {
+        whitePoint, &chromaticities->Red, &chromaticities->Green, &chromaticities->Blue
+    };
+    for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); ++i) {
+        if (!(points[i]->x > 0.0) || !(points[i]->y > 0.0) ||
+            points[i]->x + points[i]->y > 1.0)
+            return NULL;
+    }
+    cmsToneCurve *curve = cmsBuildGamma(NULL, 1.0 / gamma);
+    if (!curve)
+        return NULL;
+    cmsToneCurve *curves[] = {curve, curve, curve};
+    cmsHPROFILE profile = cmsCreateRGBProfile(whitePoint, chromaticities, curves);
+    cmsFreeToneCurve(curve);
+    return profile;
+}
+
+static bool isSRGBChromaticity(double x, double y, double expectedX, double expectedY)
+{
+    double deltaX = x - expectedX, deltaY = y - expectedY;
+    return deltaX >= -0.00005 && deltaX <= 0.00005 &&
+           deltaY >= -0.00005 && deltaY <= 0.00005;
+}
+
 static bool readPPM(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     ReadResult result;
@@ -305,6 +556,8 @@ typedef struct {
     png_infop info;
     FILE *raster;
     unsigned char *row;
+    ColorTransform color;
+    bool warning;
 } PNGState;
 
 static void pngFailure(png_structp png, png_const_charp message)
@@ -313,16 +566,23 @@ static void pngFailure(png_structp png, png_const_charp message)
     png_longjmp(png, 1);
 }
 
+static void pngWarning(png_structp png, png_const_charp message)
+{
+    (void)message;
+    PNGState *state = png_get_error_ptr(png);
+    if (state)
+        state->warning = true;
+}
+
 static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
-    (void)filename;
     PNGState *state = calloc(1, sizeof(*state));
     volatile bool success = false;
     if (!state) {
         fprintf(stderr, "Unable to allocate memory for PNG decoder\n");
         return false;
     }
-    state->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, pngFailure, pngFailure);
+    state->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, state, pngFailure, pngWarning);
     if (!state->png)
         goto cleanup;
     if (setjmp(png_jmpbuf(state->png)))
@@ -331,9 +591,89 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
     if (!state->info)
         png_error(state->png, "Unable to allocate PNG metadata");
     png_init_io(state->png, fp);
+    if (img->autoOrient || img->colorManaged) {
+        png_set_chunk_malloc_max(state->png, 64u * 1024u * 1024u);
+        png_set_chunk_cache_max(state->png, 1000);
+    }
     png_read_info(state->png, state->info);
+    if (state->warning && (img->autoOrient || img->colorManaged)) {
+        fprintf(stderr, "Invalid PNG metadata in '%s'\n", filename);
+        goto cleanup;
+    }
     img->width = png_get_image_width(state->png, state->info);
     img->height = png_get_image_height(state->png, state->info);
+    if (img->autoOrient) {
+        img->orientation = 1;
+        png_uint_32 exifSize = 0;
+        png_bytep exif = NULL;
+        if (png_get_eXIf_1(state->png, state->info, &exifSize, &exif)) {
+            if (!exifOrientation(exif, exifSize, &img->orientation)) {
+                fprintf(stderr, "Invalid PNG EXIF orientation\n");
+                goto cleanup;
+            }
+        }
+    }
+    if (!prepareOrientation(img))
+        goto cleanup;
+    if (img->colorManaged) {
+        png_charp profileName = NULL;
+        int compression = 0;
+        png_bytep profile = NULL;
+        png_uint_32 profileSize = 0;
+        double gammaValue = 0.0;
+        int intent = INTENT_RELATIVE_COLORIMETRIC;
+        double whiteX = 0.0, whiteY = 0.0;
+        double redX = 0.0, redY = 0.0, greenX = 0.0, greenY = 0.0;
+        double blueX = 0.0, blueY = 0.0;
+        bool hasChromaticities = png_get_cHRM(
+            state->png, state->info, &whiteX, &whiteY, &redX, &redY,
+            &greenX, &greenY, &blueX, &blueY) != 0;
+        if (png_get_iCCP(state->png, state->info, &profileName, &compression,
+                         &profile, &profileSize)) {
+            (void)profileName;
+            (void)compression;
+            if (!startColorTransform(&state->color, profile, profileSize))
+                goto cleanup;
+        } else if (png_get_sRGB(state->png, state->info, &intent)) {
+            if (hasChromaticities &&
+                (!isSRGBChromaticity(whiteX, whiteY, 0.3127, 0.3290) ||
+                 !isSRGBChromaticity(redX, redY, 0.6400, 0.3300) ||
+                 !isSRGBChromaticity(greenX, greenY, 0.3000, 0.6000) ||
+                 !isSRGBChromaticity(blueX, blueY, 0.1500, 0.0600))) {
+                fprintf(stderr, "Conflicting PNG sRGB and cHRM metadata\n");
+                goto cleanup;
+            }
+            if (!startColorTransform(&state->color, NULL, 0))
+                goto cleanup;
+        } else if (png_get_gAMA(state->png, state->info, &gammaValue)) {
+            cmsCIExyY whitePoint = {whiteX, whiteY, 1.0};
+            cmsCIExyYTRIPLE chromaticities = {
+                {redX, redY, 1.0}, {greenX, greenY, 1.0}, {blueX, blueY, 1.0}
+            };
+            state->color.input = gammaProfile(
+                gammaValue, hasChromaticities ? &whitePoint : NULL,
+                hasChromaticities ? &chromaticities : NULL);
+            state->color.output = cmsCreate_sRGBProfile();
+            if (state->color.input && state->color.output) {
+                state->color.transform8 = cmsCreateTransform(
+                    state->color.input, TYPE_RGB_8, state->color.output, TYPE_RGB_8,
+                    INTENT_RELATIVE_COLORIMETRIC, 0);
+                state->color.transform16 = cmsCreateTransform(
+                    state->color.input, TYPE_RGB_16, state->color.output, TYPE_RGB_16,
+                    INTENT_RELATIVE_COLORIMETRIC, 0);
+            }
+            if (!state->color.input || !state->color.output ||
+                !state->color.transform8 || !state->color.transform16) {
+                fprintf(stderr, "Invalid PNG gamma metadata\n");
+                goto cleanup;
+            }
+        } else if (hasChromaticities) {
+            fprintf(stderr, "PNG cHRM metadata without gAMA, iCCP, or sRGB is unsupported\n");
+            goto cleanup;
+        } else if (!startColorTransform(&state->color, NULL, 0)) {
+            goto cleanup;
+        }
+    }
     if (dimensionsOnly) {
         success = true;
         goto cleanup;
@@ -356,8 +696,9 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
     png_read_update_info(state->png, state->info);
     size_t rowbytes = png_get_rowbytes(state->png, state->info);
     size_t pixelbytes = depth == 16 ? 8 : 4;
-    if (!rowbytes || img->width > SIZE_MAX / pixelbytes ||
-        rowbytes != img->width * pixelbytes || img->height > INT64_MAX / rowbytes) {
+    if (!rowbytes || img->sourceWidth > SIZE_MAX / pixelbytes ||
+        rowbytes != img->sourceWidth * pixelbytes ||
+        img->sourceHeight > INT64_MAX / rowbytes) {
         fprintf(stderr, "Invalid PNG image size\n");
         goto cleanup;
     }
@@ -373,7 +714,7 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
         goto cleanup;
     }
     for (int pass = 0; pass < passes; ++pass) {
-        for (size_t y = 0; y < img->height; ++y) {
+        for (size_t y = 0; y < img->sourceHeight; ++y) {
             if (passes > 1 && pass > 0) {
                 if (fseeko(state->raster, (off_t)(y * rowbytes), SEEK_SET) ||
                     fread(state->row, 1, rowbytes, state->raster) != rowbytes) {
@@ -389,7 +730,7 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
                     goto cleanup;
                 }
             } else {
-                for (size_t x = 0; x < img->width; ++x) {
+                for (size_t x = 0; x < img->sourceWidth; ++x) {
                     uint32_t samples[4];
                     for (size_t c = 0; c < 4; ++c) {
                         size_t offset = x * pixelbytes + c * (pixelbytes / 4);
@@ -397,17 +738,28 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
                             ((uint32_t)state->row[offset] << 8) | state->row[offset + 1] :
                             state->row[offset];
                     }
+                    uint32_t rgb[3] = {samples[0], samples[1], samples[2]};
+                    if (depth == 16)
+                        transformPixel16(&state->color, rgb);
+                    else
+                        transformPixel8(&state->color, rgb);
+                    for (size_t c = 0; c < 3; ++c)
+                        samples[c] = rgb[c];
                     for (size_t c = 0; c < 3; ++c)
                         samples[c] = (samples[c] * samples[3] +
                                       (uint32_t)img->maxValue * ((uint32_t)img->maxValue - samples[3]) +
                                       (uint32_t)img->maxValue / 2) / (uint32_t)img->maxValue;
-                    if (!stagePixel(img, samples[0], samples[1], samples[2]))
+                    if (!stagePixelAt(img, x, y, samples[0], samples[1], samples[2]))
                         goto cleanup;
                 }
             }
         }
     }
     png_read_end(state->png, state->info);
+    if (state->warning && (img->autoOrient || img->colorManaged)) {
+        fprintf(stderr, "Invalid PNG metadata in '%s'\n", filename);
+        goto cleanup;
+    }
     success = true;
 cleanup:
     if (!state->png)
@@ -419,6 +771,7 @@ cleanup:
     free(state->row);
     if (state->png)
         png_destroy_read_struct(&state->png, &state->info, NULL);
+    closeColorTransform(&state->color);
     free(state);
     return success;
 }
@@ -431,6 +784,7 @@ typedef struct {
 typedef struct {
     struct jpeg_decompress_struct jpeg;
     JPEGError error;
+    ColorTransform color;
     bool created;
 } JPEGState;
 
@@ -464,13 +818,118 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensions
     state->created = true;
     jpeg_create_decompress(&state->jpeg);
     jpeg_stdio_src(&state->jpeg, fp);
+    if (img->autoOrient || img->colorManaged) {
+        jpeg_save_markers(&state->jpeg, JPEG_APP0 + 1, 0xffff);
+        jpeg_save_markers(&state->jpeg, JPEG_APP0 + 2, 0xffff);
+    }
     jpeg_read_header(&state->jpeg, TRUE);
+    unsigned char *icc = NULL;
+    size_t iccSize = 0;
+    unsigned char **iccParts = NULL;
+    size_t *iccPartSizes = NULL;
+    unsigned int iccCount = 0;
+    bool metadataValid = true;
+    if (img->autoOrient)
+        img->orientation = 1;
+    for (jpeg_saved_marker_ptr marker = state->jpeg.marker_list; marker; marker = marker->next) {
+        if (img->autoOrient && marker->marker == JPEG_APP0 + 1 &&
+            marker->data_length >= 6 && memcmp(marker->data, "Exif\0\0", 6) == 0) {
+            unsigned int orientation;
+            if (!exifOrientation(marker->data + 6, marker->data_length - 6, &orientation)) {
+                fprintf(stderr, "Invalid JPEG EXIF orientation\n");
+                metadataValid = false;
+                break;
+            }
+            img->orientation = orientation;
+        }
+        if (img->colorManaged && marker->marker == JPEG_APP0 + 2 &&
+            marker->data_length >= 12 && memcmp(marker->data, "ICC_PROFILE\0", 12) == 0) {
+            if (marker->data_length < 14) {
+                metadataValid = false;
+                break;
+            }
+            unsigned int sequence = marker->data[12], count = marker->data[13];
+            if (!sequence || !count || sequence > count ||
+                (iccCount && iccCount != count)) {
+                metadataValid = false;
+                break;
+            }
+            if (!iccCount) {
+                iccParts = calloc(count, sizeof(*iccParts));
+                iccPartSizes = calloc(count, sizeof(*iccPartSizes));
+                if (!iccParts || !iccPartSizes) {
+                    metadataValid = false;
+                    break;
+                }
+                iccCount = count;
+            }
+            if (iccParts[sequence - 1]) {
+                metadataValid = false;
+                break;
+            }
+            size_t partSize = marker->data_length - 14;
+            iccParts[sequence - 1] = malloc(partSize ? partSize : 1);
+            if (!iccParts[sequence - 1]) {
+                metadataValid = false;
+                break;
+            }
+            memcpy(iccParts[sequence - 1], marker->data + 14, partSize);
+            iccPartSizes[sequence - 1] = partSize;
+        }
+    }
+    if (metadataValid && iccCount) {
+        for (unsigned int i = 0; i < iccCount; ++i) {
+            if (!iccParts[i] || iccPartSizes[i] > SIZE_MAX - iccSize ||
+                iccSize + iccPartSizes[i] > 64u * 1024u * 1024u) {
+                metadataValid = false;
+                break;
+            }
+            iccSize += iccPartSizes[i];
+        }
+        if (metadataValid && iccSize <= UINT32_MAX) {
+            icc = malloc(iccSize ? iccSize : 1);
+            if (!icc)
+                metadataValid = false;
+            else {
+                size_t offset = 0;
+                for (unsigned int i = 0; i < iccCount; ++i) {
+                    memcpy(icc + offset, iccParts[i], iccPartSizes[i]);
+                    offset += iccPartSizes[i];
+                }
+            }
+        } else if (iccSize > UINT32_MAX) {
+            metadataValid = false;
+        }
+    }
+    for (unsigned int i = 0; i < iccCount; ++i)
+        free(iccParts[i]);
+    free(iccParts);
+    free(iccPartSizes);
+    if (!metadataValid) {
+        fprintf(stderr, "Invalid JPEG metadata\n");
+        free(icc);
+        goto cleanup;
+    }
     bool cmyk = state->jpeg.jpeg_color_space == JCS_CMYK ||
                 state->jpeg.jpeg_color_space == JCS_YCCK;
+    if (icc && (cmyk || state->jpeg.jpeg_color_space == JCS_GRAYSCALE)) {
+        fprintf(stderr, "Unsupported JPEG ICC profile for grayscale or CMYK image\n");
+        free(icc);
+        goto cleanup;
+    }
     state->jpeg.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
     img->width = state->jpeg.image_width;
     img->height = state->jpeg.image_height;
     img->maxValue = 255;
+    if (!prepareOrientation(img)) {
+        free(icc);
+        goto cleanup;
+    }
+    if (img->colorManaged && !startColorTransform(&state->color, icc, iccSize)) {
+        free(icc);
+        goto cleanup;
+    }
+    free(icc);
     if (dimensionsOnly) {
         success = true;
         goto cleanup;
@@ -479,18 +938,19 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensions
         goto cleanup;
     jpeg_start_decompress(&state->jpeg);
     size_t components = cmyk ? 4 : 3;
-    if (img->width > SIZE_MAX / components || img->width * components > UINT32_MAX) {
+    if (img->sourceWidth > SIZE_MAX / components ||
+        img->sourceWidth * components > UINT32_MAX) {
         fprintf(stderr, "Invalid JPEG row size\n");
         goto cleanup;
     }
     JSAMPARRAY row = (*state->jpeg.mem->alloc_sarray)
-        ((j_common_ptr)&state->jpeg, JPOOL_IMAGE, (JDIMENSION)(img->width * components), 1);
+        ((j_common_ptr)&state->jpeg, JPOOL_IMAGE, (JDIMENSION)(img->sourceWidth * components), 1);
     while (state->jpeg.output_scanline < state->jpeg.output_height) {
         if (jpeg_read_scanlines(&state->jpeg, row, 1) != 1) {
             fprintf(stderr, "Error reading JPEG scanline\n");
             goto cleanup;
         }
-        for (size_t x = 0; x < img->width; ++x) {
+        for (size_t x = 0; x < img->sourceWidth; ++x) {
             unsigned char *p = row[0] + x * components;
             uint32_t rgb[3];
             for (size_t c = 0; c < 3; ++c) {
@@ -501,13 +961,16 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensions
                 else
                     rgb[c] = ((uint32_t)(255 - p[c]) * (255 - p[3]) + 127) / 255;
             }
-            if (!stagePixel(img, rgb[0], rgb[1], rgb[2]))
+            transformPixel8(&state->color, rgb);
+            if (!stagePixelAt(img, x, state->jpeg.output_scanline - 1,
+                              rgb[0], rgb[1], rgb[2]))
                 goto cleanup;
         }
     }
     jpeg_finish_decompress(&state->jpeg);
     success = true;
 cleanup:
+    closeColorTransform(&state->color);
     if (state->created)
         jpeg_destroy_decompress(&state->jpeg);
     free(state);
@@ -520,6 +983,8 @@ static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensions
     unsigned char *encoded = NULL;
     size_t size = 0, capacity = 0;
     unsigned char *rgba = NULL;
+    WebPDemuxer *demux = NULL;
+    ColorTransform color = {0};
     bool success = false;
 
     for (;;) {
@@ -581,6 +1046,59 @@ static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensions
     img->width = (size_t)features.width;
     img->height = (size_t)features.height;
     img->maxValue = 255;
+    if (img->autoOrient || img->colorManaged) {
+        WebPData data = {encoded, size};
+        demux = WebPDemux(&data);
+        if (!demux) {
+            fprintf(stderr, "Invalid WebP metadata in '%s'\n", filename);
+            goto cleanup;
+        }
+        if (img->autoOrient) {
+            WebPChunkIterator iterator;
+            img->orientation = 1;
+            if (WebPDemuxGetChunk(demux, "EXIF", 1, &iterator)) {
+                const unsigned char *exif = iterator.chunk.bytes;
+                size_t exifSize = iterator.chunk.size;
+                if (exifSize > 16u * 1024u * 1024u) {
+                    WebPDemuxReleaseChunkIterator(&iterator);
+                    fprintf(stderr, "WebP EXIF metadata is too large\n");
+                    goto cleanup;
+                }
+                if (exifSize >= 6 && memcmp(exif, "Exif\0\0", 6) == 0) {
+                    exif += 6;
+                    exifSize -= 6;
+                }
+                bool valid = exifOrientation(exif, exifSize, &img->orientation);
+                WebPDemuxReleaseChunkIterator(&iterator);
+                if (!valid) {
+                    fprintf(stderr, "Invalid WebP EXIF orientation\n");
+                    goto cleanup;
+                }
+            }
+        }
+        if (img->colorManaged) {
+            WebPChunkIterator iterator;
+            if (WebPDemuxGetChunk(demux, "ICCP", 1, &iterator)) {
+                bool valid;
+                if (iterator.chunk.size > 64u * 1024u * 1024u) {
+                    fprintf(stderr, "WebP ICC profile is too large\n");
+                    valid = false;
+                } else {
+                    valid = startColorTransform(&color, iterator.chunk.bytes,
+                                                iterator.chunk.size);
+                }
+                WebPDemuxReleaseChunkIterator(&iterator);
+                if (!valid)
+                    goto cleanup;
+            } else if (!startColorTransform(&color, NULL, 0)) {
+                goto cleanup;
+            }
+        }
+    } else {
+        img->orientation = 1;
+    }
+    if (!prepareOrientation(img))
+        goto cleanup;
     if (dimensionsOnly) {
         success = true;
         goto cleanup;
@@ -590,24 +1108,32 @@ static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensions
 
     int decodedWidth, decodedHeight;
     rgba = WebPDecodeRGBA(encoded, size, &decodedWidth, &decodedHeight);
-    if (!rgba || decodedWidth != features.width || decodedHeight != features.height) {
+    if (!rgba || decodedWidth != (int)img->sourceWidth ||
+        decodedHeight != (int)img->sourceHeight) {
         fprintf(stderr, "Unable to decode WebP image '%s'\n", filename);
         goto cleanup;
     }
-    for (size_t i = 0; i < img->width * img->height; ++i) {
-        const unsigned char *pixel = rgba + i * 4;
+    for (size_t y = 0; y < img->sourceHeight; ++y) {
+      for (size_t x = 0; x < img->sourceWidth; ++x) {
+        const unsigned char *pixel = rgba + (y * img->sourceWidth + x) * 4;
         uint32_t alpha = pixel[3];
-        uint32_t red = ((uint32_t)pixel[0] * alpha + 255u * (255u - alpha) + 127u) / 255u;
-        uint32_t green = ((uint32_t)pixel[1] * alpha + 255u * (255u - alpha) + 127u) / 255u;
-        uint32_t blue = ((uint32_t)pixel[2] * alpha + 255u * (255u - alpha) + 127u) / 255u;
-        if (!stagePixel(img, red, green, blue))
+        uint32_t rgb[3] = {pixel[0], pixel[1], pixel[2]};
+        transformPixel8(&color, rgb);
+        uint32_t red = (rgb[0] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        uint32_t green = (rgb[1] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        uint32_t blue = (rgb[2] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        if (!stagePixelAt(img, x, y, red, green, blue))
             goto cleanup;
+      }
     }
     success = true;
 
 cleanup:
     if (rgba)
         WebPFree(rgba);
+    if (demux)
+        WebPDemuxDelete(demux);
+    closeColorTransform(&color);
     free(encoded);
     return success;
 }
@@ -1265,11 +1791,22 @@ int main(int argc, char *argv[])
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "--dimensions") == 0) {
-        if (argc != 3) {
-            fprintf(stderr, "Usage: %s --dimensions <input_image_file>\n", argv[0]);
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s --dimensions <input_image_file> "
+                            "[--auto-orient] [--color-managed]\n", argv[0]);
             return 1;
         }
         Image img = {0};
+        for (int i = 3; i < argc; ++i) {
+            if (strcmp(argv[i], "--auto-orient") == 0 && !img.autoOrient)
+                img.autoOrient = true;
+            else if (strcmp(argv[i], "--color-managed") == 0 && !img.colorManaged)
+                img.colorManaged = true;
+            else {
+                fprintf(stderr, "Invalid dimensions option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
         bool success = readImage(argv[2], &img, true);
         if (success && printf("%zu %zu\n", img.width, img.height) < 0) {
             fprintf(stderr, "Error writing image dimensions\n");
@@ -1285,7 +1822,8 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> "
                         "[--block-size N] [--charset balanced|measured | "
                         "--characters CHARS] [--palette FILE] "
-                        "[--tone-map absolute|palette-range] [--invert]\n", argv[0]);
+                        "[--tone-map absolute|palette-range] [--invert] "
+                        "[--auto-orient] [--color-managed]\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
@@ -1296,6 +1834,7 @@ int main(int argc, char *argv[])
     bool blockSpecified = false;
     bool charsetSpecified = false, charactersSpecified = false, paletteSpecified = false;
     bool toneSpecified = false, paletteRange = false, invert = false;
+    bool autoOrient = false, colorManaged = false;
     const char *charset = "balanced";
     const char *customCharacters = NULL;
     const char *paletteFilename = NULL;
@@ -1303,6 +1842,10 @@ int main(int argc, char *argv[])
     for (int i = 4; i < argc; ++i) {
         if (strcmp(argv[i], "--invert") == 0 && !invert) {
             invert = true;
+        } else if (strcmp(argv[i], "--auto-orient") == 0 && !autoOrient) {
+            autoOrient = true;
+        } else if (strcmp(argv[i], "--color-managed") == 0 && !colorManaged) {
+            colorManaged = true;
         } else if (strcmp(argv[i], "--block-size") == 0 && !blockSpecified && i + 1 < argc) {
             const char *text = argv[++i];
             char *end;
@@ -1375,7 +1918,8 @@ int main(int argc, char *argv[])
                       balanced, balancedCount, &palette, &paletteCount, customPalette))
         return 1;
 
-    Image img = {.colorAware = colorFilename != NULL, .invert = invert};
+    Image img = {.colorAware = colorFilename != NULL, .invert = invert,
+                 .autoOrient = autoOrient, .colorManaged = colorManaged};
     bool success = readImage(argv[1], &img, false);
     FILE *colors = NULL;
     bool colorCreated = false;
