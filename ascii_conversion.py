@@ -17,6 +17,8 @@ class ConversionRequest:
     tone_map: str | None = None
     invert: bool = False
     color_output: Path | None = None
+    auto_orient: bool = False
+    color_managed: bool = False
 
     def command(self):
         if self.contrast not in ("0", "1"):
@@ -54,6 +56,10 @@ class ConversionRequest:
             command.extend(("--tone-map", self.tone_map))
         if self.invert:
             command.append("--invert")
+        if self.auto_orient:
+            command.append("--auto-orient")
+        if self.color_managed:
+            command.append("--color-managed")
         if self.color_output is not None:
             command.extend(("--color-grid", str(self.color_output)))
         return command

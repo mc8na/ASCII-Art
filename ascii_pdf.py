@@ -395,9 +395,11 @@ def run_converter(command, description):
     return result.stdout
 
 
-def image_dimensions(converter, image_path):
+def image_dimensions(converter, image_path, *, auto_orient=False, color_managed=False):
     output = run_converter(
-        [str(converter), "--dimensions", str(image_path)], "inspect image dimensions"
+        [str(converter), "--dimensions", str(image_path),
+         *(["--auto-orient"] if auto_orient else []),
+         *(["--color-managed"] if color_managed else [])], "inspect image dimensions"
     )
     parts = output.split()
     if len(parts) != 2:
@@ -559,7 +561,8 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
                      font_size=None, leading_override=None, tone_map=None,
-                     invert=False, color_aware=False, use_palette_cache=True):
+                     invert=False, color_aware=False, use_palette_cache=True,
+                     auto_orient=False, color_managed=False):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -591,7 +594,8 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
         except OSError as exc:
             raise ValueError(f"unable to stage image input '{input_path}': {exc}") from exc
 
-        width, height = image_dimensions(converter, staged_image)
+        width, height = image_dimensions(converter, staged_image, auto_orient=auto_orient,
+                                         color_managed=color_managed)
         if block_size is None and font_size is not None:
             low, high = 1, max(width, height)
             while low < high:
@@ -660,6 +664,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             contrast=contrast, block_size=chosen_block, charset=charset,
             characters=characters, palette=palette_path, tone_map=tone_map,
             invert=invert, color_output=color_path if color_aware else None,
+            auto_orient=auto_orient, color_managed=color_managed,
         )
         run_converter(conversion.command(), "convert the image to ASCII")
         conversion_result = read_conversion_result(conversion)
@@ -731,6 +736,10 @@ def main():
                         help="convert a raster image to a measured ASCII grid and matching PDF")
     parser.add_argument("--color-aware", action="store_true",
                         help="image mode: jointly select glyphs and ink colors on white")
+    parser.add_argument("--auto-orient", action="store_true",
+                        help="image mode: apply EXIF orientation")
+    parser.add_argument("--color-managed", action="store_true",
+                        help="image mode: convert tagged raster colors to sRGB")
     parser.add_argument("--page-size", type=parse_page, default=None,
                         help="Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
     parser.add_argument("--landscape", action="store_true",
@@ -778,6 +787,8 @@ def main():
             parser.error("--charset and --characters cannot be combined")
         if args.color_aware and not args.image:
             parser.error("--color-aware requires --image")
+        if (args.auto_orient or args.color_managed) and not args.image:
+            parser.error("--auto-orient and --color-managed require --image")
         if args.no_palette_cache and not args.image:
             parser.error("--no-palette-cache requires --image")
         if args.color_aware and args.contrast != "0":
@@ -809,6 +820,8 @@ def main():
                 invert=args.invert,
                 color_aware=args.color_aware,
                 use_palette_cache=not args.no_palette_cache,
+                auto_orient=args.auto_orient,
+                color_managed=args.color_managed,
             )
             return 0
         if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \

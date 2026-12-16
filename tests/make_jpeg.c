@@ -11,8 +11,10 @@ int main(int argc, char **argv)
     if (!fp)
         return 1;
     int width = atoi(argv[3]), height = atoi(argv[4]);
-    int gray = strcmp(argv[2], "gray") == 0;
+    int gray = strcmp(argv[2], "gray") == 0 || strcmp(argv[2], "gray-pattern") == 0;
+    int pattern = strcmp(argv[2], "gray-pattern") == 0;
     int cmyk = strcmp(argv[2], "cmyk") == 0;
+    int gradient = strcmp(argv[2], "gradient") == 0;
     int components = gray ? 1 : cmyk ? 4 : 3;
     unsigned char *row = malloc((size_t)width * (size_t)components);
     if (!row) {
@@ -39,7 +41,11 @@ int main(int argc, char **argv)
     jpeg_start_compress(&jpeg, TRUE);
     while (jpeg.next_scanline < jpeg.image_height) {
         for (int x = 0; x < width; ++x) {
-            unsigned char value = x < width / 2 ? 0 : 255;
+            unsigned char value = pattern ?
+                (unsigned char)(((unsigned int)x * 31 + (unsigned int)jpeg.next_scanline * 43) % 256) :
+                gradient && width > 1 ?
+                (unsigned char)((unsigned int)x * 255 / (unsigned int)(width - 1)) :
+                x < width / 2 ? 0 : 255;
             if (cmyk) {
                 row[x * 4] = value;
                 row[x * 4 + 1] = value;

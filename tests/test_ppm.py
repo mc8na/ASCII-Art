@@ -35,7 +35,10 @@ class PPMCLITests(unittest.TestCase):
                 str(ROOT / "ppm.c"),
                 "-lpng",
                 "-ljpeg",
+                "-lwebpdemux",
                 "-lwebp",
+                "-llcms2",
+                "-lexif",
             ],
             check=True,
         )
@@ -470,7 +473,7 @@ class PPMCLITests(unittest.TestCase):
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
                 str(ROOT / "tests" / "inject_output_error.c"),
-                "-lpng", "-ljpeg", "-lwebp",
+                "-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif",
                 "-Wl,--wrap=rename", "-Wl,--wrap=fputc",
             ],
             check=True,
@@ -523,7 +526,7 @@ class PPMCLITests(unittest.TestCase):
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
                 str(ROOT / "tests" / "inject_read_error.c"), "-Wl,--wrap=fopen",
-                "-lpng", "-ljpeg", "-lwebp",
+                "-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif",
             ],
             check=True,
         )
