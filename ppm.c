@@ -126,13 +126,20 @@ static void reportImageReadError(FILE *fp, const char *filename, const char *mes
         fprintf(stderr, "%s '%s'\n", message, filename);
 }
 
-static bool startImage(Image *img)
+static bool validImageDimensions(const Image *img)
 {
     if (!img->width || !img->height || img->width > SIZE_MAX / img->height ||
         img->width * img->height > SIZE_MAX / sizeof(uint32_t)) {
         fprintf(stderr, "Invalid image size\n");
         return false;
     }
+    return true;
+}
+
+static bool startImage(Image *img)
+{
+    if (!validImageDimensions(img))
+        return false;
     img->luminance = tmpfile();
     if (!img->luminance) {
         fprintf(stderr, "Unable to create temporary image data: %s\n", strerror(errno));
@@ -176,7 +183,7 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
     return true;
 }
 
-static bool readPPM(FILE *fp, const char *filename, Image *img)
+static bool readPPM(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     ReadResult result;
     int c;
@@ -217,6 +224,9 @@ static bool readPPM(FILE *fp, const char *filename, Image *img)
         return false;
     }
 
+    if (dimensionsOnly)
+        return true;
+
     if (!startImage(img))
         return false;
     for (size_t i = 0; i < img->width * img->height; ++i) {
@@ -235,13 +245,13 @@ static bool readPPM(FILE *fp, const char *filename, Image *img)
     return true;
 }
 
-typedef bool (*Decoder)(FILE *, const char *, Image *);
+typedef bool (*Decoder)(FILE *, const char *, Image *, bool);
 
-static bool readPNG(FILE *fp, const char *filename, Image *img);
-static bool readJPEG(FILE *fp, const char *filename, Image *img);
-static bool readWebP(FILE *fp, const char *filename, Image *img);
+static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 
-static bool readImage(const char *filename, Image *img)
+static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
 {
     static const struct { int first; Decoder decode; } decoders[] = {
         { 'P', readPPM }, { 0x89, readPNG }, { 0xff, readJPEG }, { 'R', readWebP }
@@ -256,7 +266,7 @@ static bool readImage(const char *filename, Image *img)
     if (first != EOF && ungetc(first, fp) != EOF) {
         for (size_t i = 0; i < sizeof(decoders) / sizeof(decoders[0]); ++i) {
             if (first == decoders[i].first) {
-                success = decoders[i].decode(fp, filename, img);
+                success = decoders[i].decode(fp, filename, img, dimensionsOnly);
                 goto decoded;
             }
         }
@@ -265,6 +275,10 @@ static bool readImage(const char *filename, Image *img)
 decoded:
     if (!success)
         goto done;
+    if (dimensionsOnly) {
+        success = validImageDimensions(img);
+        goto done;
+    }
     success = false;
     if (fstat(fileno(fp), &img->inputStat) != 0) {
         fprintf(stderr, "Unable to inspect input file '%s': %s\n", filename, strerror(errno));
@@ -301,7 +315,7 @@ static void pngFailure(png_structp png, png_const_charp message)
     png_longjmp(png, 1);
 }
 
-static bool readPNG(FILE *fp, const char *filename, Image *img)
+static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     (void)filename;
     PNGState *state = calloc(1, sizeof(*state));
@@ -322,6 +336,10 @@ static bool readPNG(FILE *fp, const char *filename, Image *img)
     png_read_info(state->png, state->info);
     img->width = png_get_image_width(state->png, state->info);
     img->height = png_get_image_height(state->png, state->info);
+    if (dimensionsOnly) {
+        success = true;
+        goto cleanup;
+    }
     int depth = png_get_bit_depth(state->png, state->info);
     int color = png_get_color_type(state->png, state->info);
     img->maxValue = depth == 16 ? 65535 : 255;
@@ -431,7 +449,7 @@ static void jpegMessage(j_common_ptr jpeg, int level)
         jpegFailure(jpeg);
 }
 
-static bool readJPEG(FILE *fp, const char *filename, Image *img)
+static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     (void)filename;
     JPEGState *state = calloc(1, sizeof(*state));
@@ -455,6 +473,10 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img)
     img->width = state->jpeg.image_width;
     img->height = state->jpeg.image_height;
     img->maxValue = 255;
+    if (dimensionsOnly) {
+        success = true;
+        goto cleanup;
+    }
     if (!startImage(img))
         goto cleanup;
     jpeg_start_decompress(&state->jpeg);
@@ -494,7 +516,7 @@ cleanup:
     return success;
 }
 
-static bool readWebP(FILE *fp, const char *filename, Image *img)
+static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     unsigned char chunk[8192];
     unsigned char *encoded = NULL;
@@ -561,6 +583,10 @@ static bool readWebP(FILE *fp, const char *filename, Image *img)
     img->width = (size_t)features.width;
     img->height = (size_t)features.height;
     img->maxValue = 255;
+    if (dimensionsOnly) {
+        success = true;
+        goto cleanup;
+    }
     if (!startImage(img))
         goto cleanup;
 
@@ -1297,7 +1323,7 @@ int main(int argc, char *argv[])
             return 1;
         }
         Image img = {0};
-        bool success = readImage(argv[2], &img);
+        bool success = readImage(argv[2], &img, true);
         if (success && printf("%zu %zu\n", img.width, img.height) < 0) {
             fprintf(stderr, "Error writing image dimensions\n");
             success = false;
@@ -1418,7 +1444,7 @@ int main(int argc, char *argv[])
         return 1;
 
     Image img = {.colorAware = colorFilename != NULL, .invert = invert};
-    bool success = readImage(argv[1], &img);
+    bool success = readImage(argv[1], &img, false);
     FILE *colors = NULL;
     bool colorCreated = false;
     if (success && colorFilename) {

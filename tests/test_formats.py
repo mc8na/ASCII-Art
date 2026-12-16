@@ -70,6 +70,10 @@ class FormatTests(unittest.TestCase):
                                "--legacy"],
                               capture_output=True, timeout=60, **kwargs)
 
+    def dimensions(self, source=None):
+        return subprocess.run([str(self.exe), "--dimensions", str(source or self.image)],
+                              capture_output=True, timeout=30)
+
     def make_jpeg(self, kind="gray", width=32, height=8, progressive=False):
         subprocess.run([str(self.generator), str(self.image), kind, str(width), str(height),
                         "progressive" if progressive else "baseline"], check=True)
@@ -79,6 +83,22 @@ class FormatTests(unittest.TestCase):
         result = self.convert()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@+``\n")
+
+    def test_dimensions_for_supported_formats(self):
+        self.image.write_bytes(png(3, 2, 8, 0, [[b"\0"] * 3] * 2))
+        result = self.dimensions()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"3 2\n")
+
+        self.make_jpeg(width=7, height=5)
+        result = self.dimensions()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"7 5\n")
+
+        subprocess.run([str(self.webp_generator), str(self.image)], check=True)
+        result = self.dimensions()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"4 1\n")
 
     def test_animated_webp_is_rejected(self):
         subprocess.run([str(self.webp_generator), str(self.image), "animated"], check=True)

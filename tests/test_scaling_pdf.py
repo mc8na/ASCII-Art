@@ -71,6 +71,15 @@ class ScalingTests(unittest.TestCase):
         self.assertEqual(grid.returncode, 0, grid.stderr)
         self.assertEqual(grid.stdout, b"4 2\n")
 
+        self.image.write_bytes(b"P6\n7 5\n255\n")
+        result = subprocess.run(
+            [str(self.exe), "--dimensions", str(self.image)],
+            capture_output=True, timeout=30
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"7 5\n")
+        self.assertNotEqual(self.convert().returncode, 0)
+
     def test_block_mean_and_partial_blocks(self):
         self.image_data([[0, 255, 255], [0, 255, 255], [255, 255, 0]])
         result = self.convert("--block-size", "2")
