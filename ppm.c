@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <jpeglib.h>
 #include <png.h>
+#include <webp/decode.h>
 
 static const char characters[] = "`.-:|+x=X#@";
 
@@ -201,11 +202,12 @@ typedef bool (*Decoder)(FILE *, const char *, Image *);
 
 static bool readPNG(FILE *fp, const char *filename, Image *img);
 static bool readJPEG(FILE *fp, const char *filename, Image *img);
+static bool readWebP(FILE *fp, const char *filename, Image *img);
 
 static bool readImage(const char *filename, Image *img)
 {
     static const struct { int first; Decoder decode; } decoders[] = {
-        { 'P', readPPM }, { 0x89, readPNG }, { 0xff, readJPEG }
+        { 'P', readPPM }, { 0x89, readPNG }, { 0xff, readJPEG }, { 'R', readWebP }
     };
     FILE *fp = fopen(filename, "rb");
     bool success = false;
@@ -448,6 +450,100 @@ cleanup:
     if (state->created)
         jpeg_destroy_decompress(&state->jpeg);
     free(state);
+    return success;
+}
+
+static bool readWebP(FILE *fp, const char *filename, Image *img)
+{
+    unsigned char chunk[8192];
+    unsigned char *encoded = NULL;
+    size_t size = 0, capacity = 0;
+    unsigned char *rgba = NULL;
+    bool success = false;
+
+    for (;;) {
+        size_t count = fread(chunk, 1, sizeof(chunk), fp);
+        if (count) {
+            if (count > SIZE_MAX - size) {
+                fprintf(stderr, "WebP image is too large in '%s'\n", filename);
+                goto cleanup;
+            }
+            size_t required = size + count;
+            if (required > capacity) {
+                size_t next = capacity ? capacity : sizeof(chunk);
+                while (next < required) {
+                    if (next > SIZE_MAX / 2) {
+                        next = required;
+                        break;
+                    }
+                    next *= 2;
+                }
+                unsigned char *larger = realloc(encoded, next);
+                if (!larger) {
+                    fprintf(stderr, "Unable to allocate memory for WebP image\n");
+                    goto cleanup;
+                }
+                encoded = larger;
+                capacity = next;
+            }
+            memcpy(encoded + size, chunk, count);
+            size = required;
+        }
+        if (count < sizeof(chunk)) {
+            if (ferror(fp)) {
+                reportImageReadError(fp, filename, "Error reading image");
+                goto cleanup;
+            }
+            if (feof(fp))
+                break;
+            if (!count) {
+                fprintf(stderr, "Error reading image '%s'\n", filename);
+                goto cleanup;
+            }
+        }
+    }
+
+    WebPBitstreamFeatures features;
+    VP8StatusCode status = WebPGetFeatures(encoded, size, &features);
+    if (status != VP8_STATUS_OK) {
+        fprintf(stderr, "Invalid WebP image in '%s'\n", filename);
+        goto cleanup;
+    }
+    if (features.has_animation) {
+        fprintf(stderr, "Animated WebP images are not supported: '%s'\n", filename);
+        goto cleanup;
+    }
+    if (features.width <= 0 || features.height <= 0) {
+        fprintf(stderr, "Invalid WebP image size in '%s'\n", filename);
+        goto cleanup;
+    }
+    img->width = (size_t)features.width;
+    img->height = (size_t)features.height;
+    img->maxValue = 255;
+    if (!startImage(img))
+        goto cleanup;
+
+    int decodedWidth, decodedHeight;
+    rgba = WebPDecodeRGBA(encoded, size, &decodedWidth, &decodedHeight);
+    if (!rgba || decodedWidth != features.width || decodedHeight != features.height) {
+        fprintf(stderr, "Unable to decode WebP image '%s'\n", filename);
+        goto cleanup;
+    }
+    for (size_t i = 0; i < img->width * img->height; ++i) {
+        const unsigned char *pixel = rgba + i * 4;
+        uint32_t alpha = pixel[3];
+        uint32_t red = ((uint32_t)pixel[0] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        uint32_t green = ((uint32_t)pixel[1] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        uint32_t blue = ((uint32_t)pixel[2] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+        if (!stagePixel(img, red, green, blue))
+            goto cleanup;
+    }
+    success = true;
+
+cleanup:
+    if (rgba)
+        WebPFree(rgba);
+    free(encoded);
     return success;
 }
 

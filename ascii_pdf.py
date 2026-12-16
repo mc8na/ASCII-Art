@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Lay out a rectangular ASCII art file on one printable PDF page."""
+"""Lay out an ASCII text grid or rendered PDF pages in a printable PDF."""
 
 import argparse
 import math
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -13,6 +14,9 @@ DEFAULT_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 REFERENCE_ADVANCE = 1233 / 2048
 LEADING = 1.2
 MAX_PAGE_POINTS = 14400
+MAX_RENDER_PIXELS = 50_000_000
+DEFAULT_DPI = 150
+TARGET_COLUMNS = 120
 
 
 def parse_page(value):
@@ -54,7 +58,12 @@ def read_grid(path):
     return [row.decode("ascii") for row in rows]
 
 
-def render(rows, output, font_path, page, margin):
+def is_pdf_file(path):
+    with path.open("rb") as stream:
+        return b"%PDF-" in stream.read(1024)
+
+
+def load_pdf_backend(font_path):
     try:
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont, TTFError
@@ -71,6 +80,10 @@ def render(rows, output, font_path, page, margin):
         if width is None or abs(width / 1000 - REFERENCE_ADVANCE) > 0.000001:
             raise ValueError("font must be monospaced with the DejaVu Sans Mono reference advance")
     pdfmetrics.registerFont(font)
+    return canvas, font
+
+
+def draw_grid(rows, pdf, font, page, margin):
     advance = font.face.charWidths[ord("M")] / 1000
     x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
     left = max(0, -x_min)
@@ -87,7 +100,7 @@ def render(rows, output, font_path, page, margin):
     # Use the font bounding box, including overhang, to center and fit all glyphs.
     x = (page[0] - width_units * size) / 2 + left * size
     baseline = (page[1] + height_units * size) / 2 - y_max * size
-    pdf = canvas.Canvas(output, pagesize=page)
+    pdf.setPageSize(page)
     pdf.setFont("ASCIIArtMono", size)
     for row in rows:
         text = pdf.beginText(x, baseline)
@@ -96,11 +109,94 @@ def render(rows, output, font_path, page, margin):
         pdf.drawText(text)
         baseline -= LEADING * size
     pdf.showPage()
+
+
+def render(rows, output, font_path, page, margin):
+    canvas, font = load_pdf_backend(font_path)
+    pdf = canvas.Canvas(output, pagesize=page)
+    draw_grid(rows, pdf, font, page, margin)
     pdf.save()
 
 
-def create_pdf(input_path, output_path, font_path, page, margin):
-    rows = read_grid(input_path)
+def render_pages(pages, output, font_path, margin):
+    canvas, font = load_pdf_backend(font_path)
+    page_iterator = iter(pages)
+    try:
+        rows, page = next(page_iterator)
+    except StopIteration as exc:
+        raise ValueError("PDF input must contain at least one page") from exc
+    pdf = canvas.Canvas(output, pagesize=page)
+    draw_grid(rows, pdf, font, page, margin)
+    for rows, page in page_iterator:
+        draw_grid(rows, pdf, font, page, margin)
+    pdf.save()
+
+
+def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size):
+    try:
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise ValueError("PyMuPDF is required for PDF input; install requirements.txt") from exc
+
+    try:
+        document = fitz.open(str(input_path))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"unable to open PDF '{input_path}': {exc}") from exc
+    with document:
+        if document.needs_pass:
+            raise ValueError("password-protected PDFs are not supported")
+        if document.page_count == 0:
+            raise ValueError("PDF input must contain at least one page")
+        for index in range(document.page_count):
+            try:
+                page = document.load_page(index)
+                rect = page.rect
+                page_size = (float(rect.width), float(rect.height))
+            except (RuntimeError, ValueError) as exc:
+                raise ValueError(f"unable to read PDF page {index + 1}: {exc}") from exc
+            if not all(math.isfinite(value) and 0 < value <= MAX_PAGE_POINTS
+                       for value in page_size):
+                raise ValueError(f"PDF page {index + 1} has unsupported dimensions")
+            render_width = math.ceil(page_size[0] * dpi / 72)
+            render_height = math.ceil(page_size[1] * dpi / 72)
+            if render_width * render_height > MAX_RENDER_PIXELS:
+                raise ValueError(f"PDF page {index + 1} exceeds the 50-megapixel render limit")
+            try:
+                pixmap = page.get_pixmap(
+                    matrix=fitz.Matrix(dpi / 72, dpi / 72),
+                    colorspace=fitz.csRGB,
+                    alpha=False,
+                )
+            except (RuntimeError, ValueError) as exc:
+                raise ValueError(f"unable to render PDF page {index + 1}: {exc}") from exc
+
+            image_path = work_dir / f"page-{index + 1}.png"
+            text_path = work_dir / f"page-{index + 1}.txt"
+            try:
+                pixmap.save(str(image_path))
+                chosen_block = (
+                    block_size if block_size is not None
+                    else max(1, math.ceil(pixmap.width / TARGET_COLUMNS))
+                )
+                command = [str(converter), str(image_path), str(text_path), contrast,
+                           "--block-size", str(chosen_block)]
+                result = subprocess.run(
+                    command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(f"unable to process PDF page {index + 1}: {exc}") from exc
+            if result.returncode:
+                detail = result.stderr.strip()
+                raise ValueError(
+                    f"ASCII conversion failed for PDF page {index + 1}"
+                    + (f": {detail}" if detail else "")
+                )
+            yield read_grid(text_path), page_size
+
+
+def create_pdf(input_path, output_path, font_path, page, margin, *, converter=None,
+               dpi=DEFAULT_DPI, contrast="0", block_size=None):
+    is_pdf = is_pdf_file(input_path)
     try:
         info = output_path.lstat()
     except FileNotFoundError:
@@ -113,7 +209,16 @@ def create_pdf(input_path, output_path, font_path, page, margin):
     fd, temporary = tempfile.mkstemp(prefix=".ascii-pdf-", dir=output_path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            render(rows, stream, font_path, page, margin)
+            if is_pdf:
+                converter = converter or Path(__file__).with_name("ppm-ascii")
+                with tempfile.TemporaryDirectory(prefix="ascii-pdf-pages-") as directory:
+                    pages = pdf_grids(
+                        input_path, converter, Path(directory), dpi, contrast, block_size
+                    )
+                    render_pages(pages, stream, font_path, margin)
+            else:
+                rows = read_grid(input_path)
+                render(rows, stream, font_path, page, margin)
             stream.flush()
             if info is not None:
                 os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
@@ -125,17 +230,42 @@ def create_pdf(input_path, output_path, font_path, page, margin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="rectangular ASCII text file")
+    parser.add_argument("input", type=Path, help="ASCII text grid or PDF document")
     parser.add_argument("output", type=Path, help="PDF output file")
     parser.add_argument("--font", type=Path, default=Path(DEFAULT_FONT), help="DejaVu Sans Mono TTF path")
-    parser.add_argument("--page-size", type=parse_page, default=(8.5, 11),
-                        help="Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
-    parser.add_argument("--landscape", action="store_true", help="swap page width and height")
+    parser.add_argument("--page-size", type=parse_page, default=None,
+                        help="text input: Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
+    parser.add_argument("--landscape", action="store_true",
+                        help="text input: swap page width and height")
     parser.add_argument("--margin", type=parse_margin, default=0.5, help="margin in inches (default: 0.5)")
+    parser.add_argument("--converter", type=Path, help="path to the ppm-ascii executable (PDF input)")
+    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI,
+                        help=f"PDF input render resolution (default: {DEFAULT_DPI})")
+    parser.add_argument("--contrast", choices=("0", "1"), default="0",
+                        help="contrast mode for PDF input (default: 0)")
+    parser.add_argument("--block-size", type=int,
+                        help="pixel averaging block for PDF input (default: fit about 120 columns)")
     args = parser.parse_args()
-    page = args.page_size[::-1] if args.landscape else args.page_size
+    if args.dpi <= 0 or args.dpi > 600:
+        parser.error("--dpi must be between 1 and 600")
+    if args.block_size is not None and args.block_size <= 0:
+        parser.error("--block-size must be positive")
+    page_size = args.page_size or (8.5, 11)
+    page = page_size[::-1] if args.landscape else page_size
     try:
-        create_pdf(args.input, args.output, args.font, tuple(n * 72 for n in page), args.margin * 72)
+        is_pdf = is_pdf_file(args.input)
+        if is_pdf and (args.page_size is not None or args.landscape):
+            parser.error("PDF input preserves each source page's size and orientation")
+        if not is_pdf and (
+            args.converter is not None or args.dpi != DEFAULT_DPI or
+            args.contrast != "0" or args.block_size is not None
+        ):
+            parser.error("PDF conversion options can only be used with PDF input")
+        create_pdf(
+            args.input, args.output, args.font, tuple(n * 72 for n in page),
+            args.margin * 72, converter=args.converter, dpi=args.dpi,
+            contrast=args.contrast, block_size=args.block_size
+        )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

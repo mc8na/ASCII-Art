@@ -1,13 +1,14 @@
-This program converts P6 PPM, PNG, and JPEG images into ASCII art text.
+This program converts P6 PPM, PNG, JPEG, and still WebP images into ASCII art text.
 It detects the format from the input contents and reads the first image.
 By default the text grid is aspect-corrected for DejaVu Sans Mono with fixed
 line spacing. P6 supports maximum sample values from 1 to
 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
 images are not supported.
 
-Build on a POSIX system with GCC and the libpng and libjpeg development
-packages (for example, libpng-dev and libjpeg-dev on Debian/Ubuntu):
-gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg
+Build on a POSIX system with GCC and the libpng, libjpeg, and libwebp
+development packages (for example, libpng-dev, libjpeg-dev, and libwebp-dev
+on Debian/Ubuntu):
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Run:
 ./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy]
@@ -44,13 +45,15 @@ python3 -m pip install -r requirements.txt
 python3 ascii_pdf.py art.txt art.pdf
 python3 ascii_pdf.py art.txt poster.pdf --page-size 24x36
 python3 ascii_pdf.py art.txt landscape.pdf --page-size A4 --landscape --margin 0.5
+python3 ascii_pdf.py document.pdf ascii-document.pdf
 
 The helper embeds DejaVu Sans Mono and uses 1.2-em fixed line spacing. Its
 default font path is /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
-use --font PATH if it is elsewhere. The input must be a nonempty rectangular
-grid of printable ASCII, with LF line endings. Spaces, including trailing
-spaces, count as characters. The helper uses one page without wrapping or
-truncation, centered inside 0.5-inch margins by default. Page sizes are Letter
+use --font PATH if it is elsewhere. For text input, the input must be a
+nonempty rectangular grid of printable ASCII, with LF line endings. Spaces,
+including trailing spaces, count as characters. For text input, the helper uses
+one page without wrapping or truncation, centered inside 0.5-inch margins by
+default. Page sizes are Letter
 (default), A4, or WIDTHxHEIGHT in inches up to 200 inches per dimension;
 --landscape swaps width and height, and --margin specifies inches. Text is
 uniformly scaled to fit and a warning is emitted below 4 pt. More characters
@@ -58,6 +61,15 @@ may therefore make a page unreadable; use a larger block size or print a
 larger page. For the intended proportions in a text viewer, use the same font,
 fixed line spacing, and disable wrapping. PDF preserves the layout and embedded
 font, and can be printed at its page size; enlarging it does not add detail.
+For PDF input, the helper renders every source page at 150 DPI by default,
+converts each page to ASCII using the adjacent ppm-ascii executable, and writes
+all pages to one output PDF while preserving each page's size and orientation.
+The default block size targets about 120 ASCII columns per page; use --dpi,
+--block-size, and --contrast to adjust conversion. Use --converter if the
+ppm-ascii executable is elsewhere. DPI can be from 1 to 600, and rendered
+pages are limited to 50 megapixels each. Password-protected PDFs are not
+supported. PDF-specific options cannot be used with text input. PyMuPDF is
+required for PDF input.
 
 PNG supports grayscale, palette and RGB, with or without transparency,
 8/16-bit samples and interlacing (including low-bit-depth grayscale and
@@ -66,6 +78,8 @@ palette). Alpha is composited over white per channel using
 nearest integer. Only the PNG default image is rendered; animation is ignored.
 JPEG supports grayscale, color, progressive, and CMYK/YCCK where libjpeg
 supports them. Lossy JPEG encoding may change pixel values.
+WebP supports still images, including alpha composited over white; animated
+WebP images are rejected. Lossy WebP encoding may change pixel values.
 EXIF orientation and embedded color profiles are ignored: pixels are rendered
 in stored orientation and sample space, without gamma correction.
 
@@ -82,6 +96,7 @@ to the output file. Interlaced PNG also uses a temporary raster on disk.
 Progressive and other multi-scan JPEGs may require memory proportional to the
 image size inside libjpeg. Allocation and temporary-storage failures are
 reported as errors. Input can be a FIFO; it is opened once and never rewound.
+WebP decoding currently stores the encoded data and decoded pixels in memory.
 The repository does not include a prebuilt executable.
 
 To add a format, implement a decoder that reads sequentially from the supplied

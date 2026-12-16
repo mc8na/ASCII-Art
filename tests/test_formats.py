@@ -46,12 +46,17 @@ class FormatTests(unittest.TestCase):
         cls.addClassCleanup(cls.build.cleanup)
         cls.exe = Path(cls.build.name) / "ppm-ascii"
         cls.generator = Path(cls.build.name) / "make-jpeg"
+        cls.webp_generator = Path(cls.build.name) / "make-webp"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg"],
+                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg", "-lwebp"],
                        check=True)
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.generator), str(ROOT / "tests" / "make_jpeg.c"),
                         "-ljpeg"], check=True)
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-O2", "-o", str(cls.webp_generator),
+                        str(ROOT / "tests" / "make_webp.c"), "-lwebpmux", "-lwebp"],
+                       check=True)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -68,6 +73,18 @@ class FormatTests(unittest.TestCase):
     def make_jpeg(self, kind="gray", width=32, height=8, progressive=False):
         subprocess.run([str(self.generator), str(self.image), kind, str(width), str(height),
                         "progressive" if progressive else "baseline"], check=True)
+
+    def test_webp_still_image_and_transparency(self):
+        subprocess.run([str(self.webp_generator), str(self.image)], check=True)
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@+``\n")
+
+    def test_animated_webp_is_rejected(self):
+        subprocess.run([str(self.webp_generator), str(self.image), "animated"], check=True)
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Animated WebP images are not supported", result.stderr)
 
     def test_png_gray_palette_alpha_and_16bit(self):
         fixtures = [

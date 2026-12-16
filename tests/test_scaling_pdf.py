@@ -11,6 +11,11 @@ try:
 except ImportError:
     PdfReader = None
 
+try:
+    import pymupdf as fitz
+except ImportError:
+    fitz = None
+
 ROOT = Path(__file__).resolve().parents[1]
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
 
@@ -22,7 +27,8 @@ class ScalingTests(unittest.TestCase):
         cls.addClassCleanup(cls.build.cleanup)
         cls.exe = Path(cls.build.name) / "converter"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg"],
+                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg",
+                        "-lwebp"],
                        check=True)
 
     def setUp(self):
@@ -106,8 +112,18 @@ class ScalingTests(unittest.TestCase):
                 self.assertEqual(self.output.read_bytes(), b"keep")
 
 
-@unittest.skipUnless(PdfReader is not None and FONT.exists(), "requires pypdf and DejaVu Sans Mono")
+@unittest.skipUnless(PdfReader is not None and fitz is not None and FONT.exists(),
+                     "requires pypdf, PyMuPDF, and DejaVu Sans Mono")
 class PDFTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.build.cleanup)
+        cls.converter = Path(cls.build.name) / "ppm-ascii"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), "-lpng",
+                        "-ljpeg", "-lwebp"], check=True)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -115,8 +131,11 @@ class PDFTests(unittest.TestCase):
         self.output = Path(self.tmp.name) / "art.pdf"
 
     def convert(self, *options):
-        return subprocess.run([sys.executable, str(ROOT / "ascii_pdf.py"),
-                               str(self.input), str(self.output), *options],
+        command = [sys.executable, str(ROOT / "ascii_pdf.py"),
+                   str(self.input), str(self.output), *options]
+        if self.input.suffix.lower() == ".pdf":
+            command.extend(("--converter", str(self.converter)))
+        return subprocess.run(command,
                               capture_output=True, timeout=30)
 
     def test_pdf_preserves_grid_font_and_page_bounds(self):
@@ -186,3 +205,22 @@ class PDFTests(unittest.TestCase):
         result = self.convert()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.input.read_bytes(), b"abc\n")
+
+    def test_pdf_input_preserves_all_page_sizes_and_orientation(self):
+        self.input = Path(self.tmp.name) / "source.pdf"
+        document = fitz.open()
+        first = document.new_page(width=288, height=144)
+        first.draw_rect(fitz.Rect(10, 10, 278, 134), color=(0, 0, 0), fill=(0, 0, 0))
+        second = document.new_page(width=144, height=288)
+        second.draw_rect(fitz.Rect(10, 10, 134, 278), color=(0, 0, 0), fill=(0, 0, 0))
+        source_sizes = [(page.rect.width, page.rect.height) for page in document]
+        document.save(self.input)
+        document.close()
+
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = PdfReader(self.output)
+        self.assertEqual(len(output.pages), 2)
+        for page, size in zip(output.pages, source_sizes):
+            self.assertEqual((float(page.mediabox.width), float(page.mediabox.height)), size)
+            self.assertTrue(page.extract_text().strip())
