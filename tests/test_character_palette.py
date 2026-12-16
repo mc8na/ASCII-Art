@@ -71,6 +71,35 @@ class CharacterPaletteTests(unittest.TestCase):
             profile_text = profile.read_text(encoding="ascii")
             self.assertIn(f"font_sha256 {hashlib.sha256(FONT.read_bytes()).hexdigest()}", profile_text)
             self.assertIn("advance 0.60205078125", profile_text)
+            self.assertIn("ASCIIART-PALETTE 2", profile_text)
+            self.assertIn("font_size 12", profile_text)
+            self.assertIn("dpi 300", profile_text)
+            self.assertIn("metrics_source hhea", profile_text)
+            self.assertIn("leading 1.1640625", profile_text)
+            self.assertIn("renderer reportlab-", profile_text)
+
+    def test_measurement_settings_can_be_overridden(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "custom.profile"
+            report = Path(temporary) / "custom.txt"
+            result = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "measure_palette.py"),
+                    "--font-size", "9.5", "--dpi", "144", "--leading-em", "1.3",
+                    "--profile", str(profile), "--report", str(report),
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            profile_text = profile.read_text(encoding="ascii")
+            self.assertIn("font_size 9.5", profile_text)
+            self.assertIn("dpi 144", profile_text)
+            self.assertIn("metrics_source override", profile_text)
+            self.assertIn("leading 1.3", profile_text)
+            report_text = report.read_text(encoding="ascii")
+            self.assertIn("Font size: 9.5 pt", report_text)
+            self.assertIn("line spacing: 1.3 em", report_text)
 
     @unittest.skipUnless(ALTERNATE_FONT.exists(), "requires an alternate monospaced TTF font")
     def test_measurement_accepts_a_different_monospaced_font(self):

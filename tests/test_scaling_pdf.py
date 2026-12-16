@@ -54,6 +54,21 @@ class ScalingTests(unittest.TestCase):
         self.assertEqual(self.convert("--legacy").returncode, 0)
         self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 8)
 
+    def test_dimension_preflight_uses_the_image_decoder(self):
+        self.image_data([[0] * 7 for _ in range(5)])
+        result = subprocess.run(
+            [str(self.exe), "--dimensions", str(self.image)],
+            capture_output=True, timeout=30
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"7 5\n")
+        grid = subprocess.run(
+            [str(self.exe), "--grid-dimensions", "7", "5", "2", "0.5", "1"],
+            capture_output=True, timeout=30
+        )
+        self.assertEqual(grid.returncode, 0, grid.stderr)
+        self.assertEqual(grid.stdout, b"4 2\n")
+
     def test_block_mean_and_partial_blocks(self):
         self.image_data([[0, 255, 255], [0, 255, 255], [255, 255, 0]])
         result = self.convert("--block-size", "2")
@@ -154,6 +169,119 @@ class PDFTests(unittest.TestCase):
             command.extend(("--converter", str(self.converter)))
         return subprocess.run(command,
                               capture_output=True, timeout=30)
+
+    def write_black_ppm(self, path, width, height):
+        path.write_bytes(
+            f"P6\n{width} {height}\n255\n".encode("ascii")
+            + b"\x00\x00\x00" * width * height
+        )
+
+    def test_image_workflow_writes_a_locked_text_pdf_and_profile(self):
+        self.input = Path(self.tmp.name) / "image.ppm"
+        self.output = Path(self.tmp.name) / "image.pdf"
+        self.write_black_ppm(self.input, 256, 256)
+        result = self.convert("--image", "--converter", str(self.converter))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        text_path = self.output.with_suffix(".txt")
+        profile_path = self.output.with_suffix(".profile")
+        self.assertTrue(text_path.is_file())
+        self.assertTrue(profile_path.is_file())
+        rows = text_path.read_text(encoding="ascii").splitlines()
+        self.assertTrue(rows)
+        self.assertLess(len(rows[0]), 256)
+        self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
+
+        metadata = {}
+        for line in profile_path.read_text(encoding="ascii").splitlines()[1:8]:
+            key, value = line.split(maxsplit=1)
+            metadata[key] = value
+        self.assertEqual(metadata["font_size"], "12")
+        self.assertEqual(metadata["dpi"], "300")
+        self.assertEqual(metadata["leading"], "1.1640625")
+        self.assertTrue(metadata["renderer"].startswith("reportlab-"))
+
+        pdf = PdfReader(self.output)
+        extracted = pdf.pages[0].extract_text().splitlines()
+        self.assertEqual(extracted, rows)
+        sizes = []
+        pdf.pages[0].extract_text(
+            visitor_text=lambda text, cm, tm, font, size: sizes.append(size)
+            if text.strip() else None
+        )
+        self.assertTrue(sizes)
+        self.assertTrue(all(abs(size - 12) < 1e-6 for size in sizes))
+
+        reused = Path(self.tmp.name) / "reused.pdf"
+        reuse_result = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "ascii_pdf.py"),
+                str(text_path), str(reused), "--palette", str(profile_path),
+            ],
+            capture_output=True, timeout=30
+        )
+        self.assertEqual(reuse_result.returncode, 0, reuse_result.stderr)
+        self.assertEqual(PdfReader(reused).pages[0].extract_text().splitlines(), rows)
+
+        mismatched_profile = Path(self.tmp.name) / "mismatched.profile"
+        profile_text = profile_path.read_text(encoding="ascii")
+        renderer_line = next(line for line in profile_text.splitlines()
+                             if line.startswith("renderer "))
+        mismatched_profile.write_text(
+            profile_text.replace(renderer_line, "renderer reportlab-other,pymupdf-other"),
+            encoding="ascii",
+        )
+        mismatch = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "ascii_pdf.py"),
+                str(text_path), str(Path(self.tmp.name) / "mismatch.pdf"),
+                "--palette", str(mismatched_profile),
+            ],
+            capture_output=True, timeout=30
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn(b"renderer version", mismatch.stderr)
+
+        oversized_text = Path(self.tmp.name) / "oversized.txt"
+        oversized_text.write_text(("@" * 1000 + "\n") * 100, encoding="ascii")
+        too_large = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "ascii_pdf.py"),
+                str(oversized_text), str(Path(self.tmp.name) / "too-large.pdf"),
+                "--palette", str(profile_path),
+            ],
+            capture_output=True, timeout=30
+        )
+        self.assertNotEqual(too_large.returncode, 0)
+        self.assertIn(b"does not fit", too_large.stderr)
+
+    def test_explicit_block_size_shrinks_and_records_final_font_size(self):
+        self.input = Path(self.tmp.name) / "explicit.ppm"
+        self.output = Path(self.tmp.name) / "explicit.pdf"
+        self.write_black_ppm(self.input, 128, 128)
+        result = self.convert(
+            "--image", "--converter", str(self.converter),
+            "--block-size", "1", "--page-size", "4x4"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
+        font_size = float(next(line.split()[1] for line in profile.splitlines()
+                               if line.startswith("font_size ")))
+        self.assertGreater(font_size, 0)
+        self.assertLess(font_size, 12)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(rows[0]), 128)
+        self.assertEqual(len(rows), 66)
+        reused = Path(self.tmp.name) / "explicit-reused.pdf"
+        reuse_result = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "ascii_pdf.py"),
+                str(self.output.with_suffix(".txt")), str(reused),
+                "--palette", str(self.output.with_suffix(".profile")),
+            ],
+            capture_output=True, timeout=30
+        )
+        self.assertEqual(reuse_result.returncode, 0, reuse_result.stderr)
 
     def test_pdf_preserves_grid_font_and_page_bounds(self):
         lines = ["@  x ", " `+  ", " xx @"]

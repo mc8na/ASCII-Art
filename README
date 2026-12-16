@@ -74,11 +74,21 @@ To regenerate the compiled-in default weights as well:
 
 python3 measure_palette.py --header character_palette.h
 
-The script uses ReportLab and PyMuPDF from requirements.txt. It accepts a
-monospaced font only when all printable ASCII glyphs have the same advance.
-The profile records the font's SHA-256, advance, and line spacing so the PDF
-renderer can reject a mismatched font. Font size and measurement DPI remain
-12 pt and 300 DPI; line spacing is 1.2 em.
+The script uses ReportLab, PyMuPDF, and fontTools from requirements.txt. It
+accepts a monospaced font only when all printable ASCII glyphs have the same
+advance. New profiles record the font's SHA-256, point size, DPI, renderer
+versions, advance, leading, and line-spacing source. By default, leading comes
+from the font's hhea metrics, or from OS/2 typographic metrics when the font
+marks those metrics for use. Missing or invalid metrics fall back to 1.2 em.
+Use `--font-size`, `--dpi`, and `--leading-em` to set measurement parameters;
+for example:
+
+python3 measure_palette.py --font /path/to/Mono.ttf --font-size 10 --dpi 300 \
+  --leading-em 1.2 --profile mono.profile --report mono-palette.txt
+
+The checked-in original catalog remains measured at 12 pt, 300 DPI, and 1.2-em
+spacing. The standalone generator's default leading is derived from the
+selected font.
 Compare the old and balanced palettes with the same input and settings:
 
 ./ppm-ascii Ski.ppm legacy.txt 1 --charset legacy
@@ -105,17 +115,23 @@ python3 ascii_pdf.py art.txt landscape.pdf --page-size A4 --landscape --margin 0
 python3 ascii_pdf.py document.pdf ascii-document.pdf
 python3 ascii_pdf.py document.pdf custom-font.pdf --font /path/to/Mono.ttf \
   --palette mono.palette --charset balanced
+python3 ascii_pdf.py photo.png photo.pdf --image
+python3 ascii_pdf.py photo.png poster.pdf --image --font /path/to/Mono.ttf \
+  --page-size 24x36 --dpi 300 --leading-em 1.2
 
-The helper embeds the selected monospaced font and uses 1.2-em fixed line
-spacing. Its default font path is /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
+The helper embeds the selected monospaced font. Its default font path is
+/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf;
 use --font PATH to select another monospaced TrueType font. For text input, the input must be a
 nonempty rectangular grid of printable ASCII, with LF line endings. Spaces,
 including trailing spaces, count as characters. For text input, the helper uses
 one page without wrapping or truncation, centered inside 0.5-inch margins by
-default. Page sizes are Letter
+default. Without `--palette`, it retains the existing 1.2-em spacing and fits
+the text to the page. With `--palette`, it uses the profile's font-derived
+leading and locks the recorded point size; it rejects a mismatched font,
+renderer version, or grid that cannot fit. Page sizes are Letter
 (default), A4, or WIDTHxHEIGHT in inches up to 200 inches per dimension;
---landscape swaps width and height, and --margin specifies inches. Text is
-uniformly scaled to fit and a warning is emitted below 4 pt. More characters
+--landscape swaps width and height, and --margin specifies inches. Text without
+a profile is uniformly scaled to fit and a warning is emitted below 4 pt. More characters
 may therefore make a page unreadable; use a larger block size or print a
 larger page. For the intended proportions in a text viewer, use the same font,
 fixed line spacing, and disable wrapping. PDF preserves the layout and embedded
@@ -129,8 +145,33 @@ The default block size targets about 120 ASCII columns per page; use --dpi,
 --block-size, and --contrast to adjust conversion. Use --converter if the
 ppm-ascii executable is elsewhere. DPI can be from 1 to 600, and rendered
 pages are limited to 50 megapixels each. Password-protected PDFs are not
-supported. PDF-specific options cannot be used with text input. PyMuPDF is
-required for PDF input.
+supported. PDF conversion continues to fit each generated page to its source
+page. PyMuPDF is required for PDF input.
+
+Raster image to matched PDF:
+
+`--image` uses the same image decoders as `ppm-ascii`, preflights the image
+dimensions, measures all 95 printable ASCII glyphs in the selected font at
+the final output size, and writes a matching PDF, rectangular text grid, and
+palette profile. With `photo.pdf` as output, the defaults are `photo.txt` and
+`photo.profile`; use `--text-output` and `--profile-output` to choose other
+paths. It defaults to DejaVu Sans Mono, a 12 pt target, 300 DPI measurement,
+Letter page, and 0.5-inch margins. Leading is derived from the font's vertical
+metrics using the precedence above; `--leading-em` overrides it.
+
+If `--block-size` is omitted, the workflow selects the smallest pixel averaging
+block that lets the grid fit at the target 12 pt size, preserving as much
+detail as possible. An explicit `--block-size` takes precedence; the font
+shrinks only if that grid will not fit. `--font-size` sets a different target.
+The emitted profile records the actual final point size and rasterizer
+versions. Re-render the `.txt` at the matched size and spacing with:
+
+python3 ascii_pdf.py photo.txt replay.pdf --font /path/to/Mono.ttf \
+  --palette photo.profile
+
+The profile is tied to its exact font file and ReportLab/PyMuPDF versions;
+incompatible reuse is rejected. Darkness is exact only relative to the
+recorded measurement renderer, not every PDF viewer or printer.
 
 PNG supports grayscale, palette and RGB, with or without transparency,
 8/16-bit samples and interlacing (including low-bit-depth grayscale and

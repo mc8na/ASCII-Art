@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Lay out an ASCII text grid or rendered PDF pages in a printable PDF."""
+"""Convert raster images, ASCII text grids, or PDFs into printable PDFs."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,6 +20,18 @@ MAX_PAGE_POINTS = 14400
 MAX_RENDER_PIXELS = 50_000_000
 DEFAULT_DPI = 150
 TARGET_COLUMNS = 120
+MEASUREMENT_DPI = 300
+
+
+@dataclass(frozen=True)
+class PaletteProfile:
+    font_size: float
+    dpi: int
+    font_sha256: str
+    advance: float
+    leading: float
+    renderer: str | None
+    metrics_source: str | None
 
 
 def parse_page(value):
@@ -86,56 +101,117 @@ def load_pdf_backend(font_path):
     return canvas, font
 
 
-def read_palette_metrics(path, font_path):
+def current_renderer_id():
     try:
-        with path.open(encoding="ascii") as stream:
-            if stream.readline().strip() != "ASCIIART-PALETTE 1":
+        import pymupdf
+        from reportlab import Version as reportlab_version
+    except ImportError as exc:
+        raise ValueError("ReportLab and PyMuPDF are required to validate this profile") from exc
+    return f"reportlab-{reportlab_version},pymupdf-{pymupdf.VersionBind}"
+
+
+def read_palette_profile(path, font_path):
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+        if not lines or not re.fullmatch(r"ASCIIART-PALETTE [12]", lines[0]):
+            raise ValueError("unsupported palette profile format")
+        version = int(lines[0].split()[1])
+        expected = (
+            ("font_size", "dpi", "font_sha256", "renderer", "metrics_source", "advance", "leading")
+            if version == 2 else
+            ("font_size", "dpi", "font_sha256", "advance", "leading")
+        )
+        fields = {}
+        for line, name in zip(lines[1:], expected):
+            parts = line.split(maxsplit=1)
+            if len(parts) != 2 or parts[0] != name:
                 raise ValueError("unsupported palette profile format")
-            fields = {}
-            for expected in ("font_size", "dpi", "font_sha256", "advance", "leading"):
-                parts = stream.readline().split()
-                if len(parts) != 2 or parts[0] != expected:
-                    raise ValueError("invalid palette profile metadata")
-                fields[expected] = parts[1]
-        font_size = int(fields["font_size"])
+            fields[name] = parts[1]
+        if len(lines) != len(expected) + 1 + 95:
+            raise ValueError("palette profile must contain 95 glyph measurements")
+        font_size = float(fields["font_size"])
         dpi = int(fields["dpi"])
         advance = float(fields["advance"])
         leading = float(fields["leading"])
         font_digest = hashlib.sha256(font_path.read_bytes()).hexdigest()
-    except (OSError, UnicodeError, KeyError, ValueError) as exc:
+        glyphs = []
+        for line in lines[len(expected) + 1:]:
+            parts = line.split()
+            if len(parts) != 3:
+                raise ValueError("invalid glyph measurement")
+            code, darkness, balanced = map(int, parts)
+            if not (32 <= code <= 126 and 0 <= darkness <= 1_000_000 and balanced in (0, 1)):
+                raise ValueError("invalid glyph measurement")
+            glyphs.append((code, darkness, balanced))
+    except (OSError, UnicodeError, KeyError, ValueError, OverflowError) as exc:
         raise ValueError(f"unable to read palette profile '{path}': {exc}") from exc
     if (font_size <= 0 or dpi <= 0 or not math.isfinite(advance) or
-            not math.isfinite(leading) or advance <= 0 or leading <= 0):
+            not math.isfinite(leading) or advance <= 0 or not 0 < leading <= 10 or
+            advance / leading > 2):
         raise ValueError(f"invalid metrics in palette profile '{path}'")
+    if not math.isfinite(font_size) or font_size > 1000:
+        raise ValueError(f"invalid font size in palette profile '{path}'")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", fields["font_sha256"]):
+        raise ValueError(f"invalid font hash in palette profile '{path}'")
+    if (len({code for code, _, _ in glyphs}) != 95 or
+            {code for code, _, _ in glyphs} != set(range(32, 127)) or
+            sum(balanced for _, _, balanced in glyphs) != 11 or
+            glyphs != sorted(glyphs, key=lambda glyph: (glyph[1], glyph[0]))):
+        raise ValueError(f"invalid glyph order or coverage in palette profile '{path}'")
     if fields["font_sha256"] != font_digest:
         raise ValueError("palette profile was measured with a different font file")
-    return advance, leading
+    return PaletteProfile(
+        font_size, dpi, fields["font_sha256"], advance, leading,
+        fields.get("renderer"), fields.get("metrics_source")
+    )
 
 
 def validate_palette_font(font, font_path, palette_path):
-    profile_advance, profile_leading = read_palette_metrics(palette_path, font_path)
+    profile = read_palette_profile(palette_path, font_path)
     font_advance = font.face.charWidths[ord("M")] / 1000
-    if abs(profile_advance - font_advance) > 0.000001:
+    if abs(profile.advance - font_advance) > 0.000001:
         raise ValueError("palette profile advance does not match the selected PDF font")
-    if abs(profile_leading - LEADING) > 0.000001:
-        raise ValueError("palette profile line spacing does not match the PDF renderer")
+    if profile.renderer is not None and profile.renderer != current_renderer_id():
+        raise ValueError("palette profile renderer version does not match the installed renderer")
+    return profile
 
 
-def draw_grid(rows, pdf, font, page, margin):
+def grid_fit_size_dimensions(columns, row_count, font, page, margin, leading=LEADING):
+    advance = font.face.charWidths[ord("M")] / 1000
+    x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
+    left = max(0, -x_min)
+    right = max(0, x_max - advance)
+    width_units = columns * advance + left + right
+    height_units = (row_count - 1) * leading + y_max - y_min
+    available_width, available_height = (dimension - 2 * margin for dimension in page)
+    if available_width <= 0 or available_height <= 0:
+        raise ValueError("margins leave no printable area")
+    return min(available_width / width_units, available_height / height_units)
+
+
+def grid_fit_size(rows, font, page, margin, leading=LEADING):
+    return grid_fit_size_dimensions(len(rows[0]), len(rows), font, page, margin, leading)
+
+
+def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=None):
     advance = font.face.charWidths[ord("M")] / 1000
     x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
     left = max(0, -x_min)
     right = max(0, x_max - advance)
     width_units = len(rows[0]) * advance + left + right
-    height_units = (len(rows) - 1) * LEADING + y_max - y_min
-    available_width, available_height = (dimension - 2 * margin for dimension in page)
-    if available_width <= 0 or available_height <= 0:
-        raise ValueError("margins leave no printable area")
-    size = min(available_width / width_units, available_height / height_units)
+    height_units = (len(rows) - 1) * leading + y_max - y_min
+    fit_size = grid_fit_size(rows, font, page, margin, leading)
+    if locked_size is not None:
+        if locked_size > fit_size + 1e-8:
+            raise ValueError(
+                f"grid does not fit the page at the profile's locked {locked_size:g} pt font size"
+            )
+        size = locked_size
+    else:
+        size = fit_size
     if size < 4:
         print(f"Warning: fitted font size is {size:.2f} pt and may be difficult to read", file=sys.stderr)
 
-    # Use the font bounding box, including overhang, to center and fit all glyphs.
     x = (page[0] - width_units * size) / 2 + left * size
     baseline = (page[1] + height_units * size) / 2 - y_max * size
     pdf.setPageSize(page)
@@ -145,30 +221,40 @@ def draw_grid(rows, pdf, font, page, margin):
         text.setFont("ASCIIArtMono", size)
         text.textOut(row)
         pdf.drawText(text)
-        baseline -= LEADING * size
+        baseline -= leading * size
     pdf.showPage()
 
 
-def render(rows, output, font_path, page, margin):
+def render(rows, output, font_path, page, margin, palette_path=None):
     canvas, font = load_pdf_backend(font_path)
-    pdf = canvas.Canvas(output, pagesize=page)
-    draw_grid(rows, pdf, font, page, margin)
+    profile = validate_palette_font(font, font_path, palette_path) if palette_path else None
+    pdf = canvas.Canvas(str(output) if isinstance(output, Path) else output, pagesize=page)
+    draw_grid(
+        rows, pdf, font, page, margin,
+        leading=profile.leading if profile else LEADING,
+        locked_size=profile.font_size if profile else None
+    )
     pdf.save()
 
 
 def render_pages(pages, output, font_path, margin, palette_path=None):
     canvas, font = load_pdf_backend(font_path)
-    if palette_path is not None:
-        validate_palette_font(font, font_path, palette_path)
+    profile = validate_palette_font(font, font_path, palette_path) if palette_path else None
     page_iterator = iter(pages)
     try:
         rows, page = next(page_iterator)
     except StopIteration as exc:
         raise ValueError("PDF input must contain at least one page") from exc
     pdf = canvas.Canvas(output, pagesize=page)
-    draw_grid(rows, pdf, font, page, margin)
+    draw_grid(
+        rows, pdf, font, page, margin,
+        leading=profile.leading if profile else LEADING
+    )
     for rows, page in page_iterator:
-        draw_grid(rows, pdf, font, page, margin)
+        draw_grid(
+            rows, pdf, font, page, margin,
+            leading=profile.leading if profile else LEADING
+        )
     pdf.save()
 
 
@@ -241,6 +327,196 @@ def pdf_grids(input_path, converter, work_dir, dpi, contrast, block_size,
             yield read_grid(text_path), page_size
 
 
+def run_converter(command, description):
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"unable to {description}: {exc}") from exc
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise ValueError(f"unable to {description}" + (f": {detail}" if detail else ""))
+    return result.stdout
+
+
+def image_dimensions(converter, image_path):
+    output = run_converter(
+        [str(converter), "--dimensions", str(image_path)], "inspect image dimensions"
+    )
+    parts = output.split()
+    if len(parts) != 2:
+        raise ValueError("converter returned invalid image dimensions")
+    try:
+        width, height = (int(value) for value in parts)
+    except ValueError as exc:
+        raise ValueError("converter returned invalid image dimensions") from exc
+    if width <= 0 or height <= 0:
+        raise ValueError("converter returned invalid image dimensions")
+    return width, height
+
+
+def converter_grid_dimensions(converter, width, height, block_size, advance, leading):
+    output = run_converter(
+        [
+            str(converter), "--grid-dimensions", str(width), str(height),
+            str(block_size), f"{advance:.17g}", f"{leading:.17g}",
+        ],
+        "calculate converted grid dimensions",
+    )
+    parts = output.split()
+    if len(parts) != 2:
+        raise ValueError("converter returned invalid scaled image dimensions")
+    try:
+        columns, rows = (int(value) for value in parts)
+    except ValueError as exc:
+        raise ValueError("converter returned invalid scaled image dimensions") from exc
+    if columns <= 0 or rows <= 0:
+        raise ValueError("converter returned invalid scaled image dimensions")
+    return columns, rows
+
+
+def output_paths(input_path, pdf_path, text_path, profile_path):
+    paths = (pdf_path, text_path, profile_path)
+    normalized = [path.resolve(strict=False) for path in paths]
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("PDF, text, and palette profile outputs must be different files")
+    input_resolved = input_path.resolve(strict=False)
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            raise ValueError(f"output '{path}' must be a regular file, not a symlink or device")
+        if path.resolve(strict=False) == input_resolved:
+            raise ValueError("input and output must not refer to the same file")
+        if info is not None and input_path.exists() and os.path.samefile(input_path, path):
+            raise ValueError("input and output must not refer to the same file")
+
+
+def commit_output(source, destination):
+    try:
+        existing = destination.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (not stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode)):
+        raise ValueError(f"output '{destination}' must be a regular file, not a symlink or device")
+    mode = stat.S_IMODE(existing.st_mode) if existing else stat.S_IMODE(source.stat().st_mode)
+    fd, temporary = tempfile.mkstemp(prefix=".ascii-output-", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as target, source.open("rb") as input_stream:
+            shutil.copyfileobj(input_stream, target)
+            target.flush()
+            os.fchmod(target.fileno(), mode)
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def create_image_pdf(input_path, output_path, text_path, profile_path, font_path,
+                     page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
+                     contrast="0", block_size=None, charset=None, characters=None,
+                     font_size=12, leading_override=None):
+    from measure_palette import font_leading
+
+    converter = converter or Path(__file__).with_name("ppm-ascii")
+    output_paths(input_path, output_path, text_path, profile_path)
+    if not input_path.is_file():
+        raise ValueError("image-to-PDF input must be a regular image file")
+    if not 1 <= dpi <= 1200:
+        raise ValueError("measurement DPI must be between 1 and 1200")
+    if not math.isfinite(font_size) or not 0 < font_size <= 1000:
+        raise ValueError("target font size must be greater than 0 and at most 1000 pt")
+    if block_size is not None and block_size <= 0:
+        raise ValueError("block size must be positive")
+
+    _, font = load_pdf_backend(font_path)
+    leading, metric_source = font_leading(font_path, leading_override)
+    advance = font.face.charWidths[ord("M")] / 1000
+    with tempfile.TemporaryDirectory(prefix="ascii-image-pdf-") as directory:
+        work_dir = Path(directory)
+        staged_image = work_dir / "input.image"
+        try:
+            with input_path.open("rb") as source, staged_image.open("wb") as target:
+                shutil.copyfileobj(source, target)
+        except OSError as exc:
+            raise ValueError(f"unable to stage image input '{input_path}': {exc}") from exc
+
+        width, height = image_dimensions(converter, staged_image)
+        if block_size is None:
+            low, high = 1, max(width, height)
+            while low < high:
+                candidate = (low + high) // 2
+                columns, rows = converter_grid_dimensions(
+                    converter, width, height, candidate, advance, leading
+                )
+                fit = grid_fit_size_dimensions(columns, rows, font, page, margin, leading)
+                if fit >= font_size:
+                    high = candidate
+                else:
+                    low = candidate + 1
+            chosen_block = low
+        else:
+            chosen_block = block_size
+
+        columns, rows = converter_grid_dimensions(
+            converter, width, height, chosen_block, advance, leading
+        )
+        fit_size = grid_fit_size_dimensions(columns, rows, font, page, margin, leading)
+        if block_size is None and fit_size + 1e-8 < font_size:
+            raise ValueError("page is too small to fit even a single image cell at the target font size")
+        measured_size = min(font_size, fit_size)
+        if measured_size <= 0 or not math.isfinite(measured_size):
+            raise ValueError("image grid cannot fit inside the selected page and margins")
+
+        palette_path = work_dir / "palette.profile"
+        report_path = work_dir / "palette-report.txt"
+        measure_command = [
+            sys.executable, str(Path(__file__).with_name("measure_palette.py")),
+            "--font", str(font_path), "--font-size", f"{measured_size:.17g}",
+            "--dpi", str(dpi), "--profile", str(palette_path), "--report", str(report_path),
+        ]
+        if leading_override is not None:
+            measure_command.extend(("--leading-em", f"{leading_override:.17g}"))
+        run_converter(measure_command, "measure the selected font palette")
+        profile = read_palette_profile(palette_path, font_path)
+        if (profile.dpi != dpi or profile.metrics_source != metric_source or
+                abs(profile.advance - advance) > 0.000001 or
+                abs(profile.leading - leading) > 1e-9 or
+                abs(profile.font_size - measured_size) > 1e-8):
+            raise ValueError("measured palette metrics differ from the image preflight")
+
+        staged_text = work_dir / "image.txt"
+        conversion = [
+            str(converter), str(staged_image), str(staged_text), contrast,
+            "--block-size", str(chosen_block), "--palette", str(palette_path),
+        ]
+        if charset is not None:
+            conversion.extend(("--charset", charset))
+        if characters is not None:
+            conversion.extend(("--characters", characters))
+        run_converter(conversion, "convert the image to ASCII")
+        converted_rows = read_grid(staged_text)
+        if (len(converted_rows[0]) != columns or len(converted_rows) != rows):
+            raise ValueError(
+                "converter output dimensions differ from image preflight "
+                f"(expected {columns}x{rows}, got {len(converted_rows[0])}x{len(converted_rows)})"
+            )
+
+        staged_pdf = work_dir / "image.pdf"
+        render(converted_rows, staged_pdf, font_path, page, margin, palette_path)
+        commit_sources = (
+            (staged_text, text_path),
+            (palette_path, profile_path),
+            (staged_pdf, output_path),
+        )
+        for source, destination in commit_sources:
+            commit_output(source, destination)
+    return chosen_block, measured_size, columns, rows
+
+
 def create_pdf(input_path, output_path, font_path, page, margin, *, converter=None,
                dpi=DEFAULT_DPI, contrast="0", block_size=None, charset=None,
                characters=None, palette=None):
@@ -267,7 +543,7 @@ def create_pdf(input_path, output_path, font_path, page, margin, *, converter=No
                     render_pages(pages, stream, font_path, margin, palette)
             else:
                 rows = read_grid(input_path)
-                render(rows, stream, font_path, page, margin)
+                render(rows, stream, font_path, page, margin, palette)
             stream.flush()
             if info is not None:
                 os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
@@ -279,51 +555,93 @@ def create_pdf(input_path, output_path, font_path, page, margin, *, converter=No
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="ASCII text grid or PDF document")
+    parser.add_argument("input", type=Path, help="ASCII text grid, PDF document, or image with --image")
     parser.add_argument("output", type=Path, help="PDF output file")
     parser.add_argument("--font", type=Path, default=Path(DEFAULT_FONT),
                         help="monospaced TTF font path")
+    parser.add_argument("--image", action="store_true",
+                        help="convert a raster image to a measured ASCII grid and matching PDF")
     parser.add_argument("--page-size", type=parse_page, default=None,
-                        help="text input: Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
+                        help="Letter, A4, or WIDTHxHEIGHT in inches (default: Letter)")
     parser.add_argument("--landscape", action="store_true",
-                        help="text input: swap page width and height")
+                        help="swap page width and height")
     parser.add_argument("--margin", type=parse_margin, default=0.5, help="margin in inches (default: 0.5)")
-    parser.add_argument("--converter", type=Path, help="path to the ppm-ascii executable (PDF input)")
-    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI,
-                        help=f"PDF input render resolution (default: {DEFAULT_DPI})")
+    parser.add_argument("--converter", type=Path,
+                        help="path to the ppm-ascii executable (image or PDF input)")
+    parser.add_argument("--dpi", type=int,
+                        help=f"rasterization DPI (default: {DEFAULT_DPI} for PDF, {MEASUREMENT_DPI} for image)")
     parser.add_argument("--contrast", choices=("0", "1"), default="0",
-                        help="contrast mode for PDF input (default: 0)")
+                        help="contrast mode for raster input (default: 0)")
     parser.add_argument("--block-size", type=int,
-                        help="pixel averaging block for PDF input (default: fit about 120 columns)")
+                        help="pixel averaging block (default: auto-fit target font size for image, about 120 PDF columns)")
     parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
-                        help="character palette for PDF input")
-    parser.add_argument("--characters", help="custom measured character subset for PDF input")
+                        help="character palette for image/PDF input")
+    parser.add_argument("--characters", help="custom measured character subset for image/PDF input")
     parser.add_argument("--palette", type=Path,
-                        help="measured palette profile for PDF input and its selected font")
+                        help="measured palette profile for text/PDF input and its selected font")
+    parser.add_argument("--font-size", type=float,
+                        help="image mode: target font size in points (default: 12)")
+    parser.add_argument("--leading-em", type=float,
+                        help="image mode: override font-derived line spacing in em")
+    parser.add_argument("--text-output", type=Path,
+                        help="image mode: ASCII grid output (default: PDF path with .txt suffix)")
+    parser.add_argument("--profile-output", type=Path,
+                        help="image mode: palette profile output (default: PDF path with .profile suffix)")
     args = parser.parse_args()
-    if args.dpi <= 0 or args.dpi > 600:
-        parser.error("--dpi must be between 1 and 600")
     if args.block_size is not None and args.block_size <= 0:
         parser.error("--block-size must be positive")
     page_size = args.page_size or (8.5, 11)
     page = page_size[::-1] if args.landscape else page_size
     try:
         is_pdf = is_pdf_file(args.input)
-        if is_pdf and (args.page_size is not None or args.landscape):
-            parser.error("PDF input preserves each source page's size and orientation")
+        if args.dpi is not None and (
+            args.dpi <= 0 or args.dpi > (1200 if args.image else 600)
+        ):
+            parser.error(f"--dpi must be between 1 and {'1200' if args.image else '600'}")
         if args.charset is not None and args.characters is not None:
             parser.error("--charset and --characters cannot be combined")
+        if args.image:
+            if is_pdf:
+                parser.error("--image cannot be used with PDF input")
+            if args.palette is not None:
+                parser.error("--image creates its own measured palette profile")
+            if (args.font_size is not None and
+                    (not math.isfinite(args.font_size) or not 0 < args.font_size <= 1000)):
+                parser.error("--font-size must be greater than 0 and at most 1000")
+            if args.leading_em is not None and (
+                not math.isfinite(args.leading_em) or not 0 < args.leading_em <= 10
+            ):
+                parser.error("--leading-em must be greater than 0 and at most 10")
+            text_path = args.text_output or args.output.with_suffix(".txt")
+            profile_path = args.profile_output or args.output.with_suffix(".profile")
+            create_image_pdf(
+                args.input, args.output, text_path, profile_path, args.font,
+                tuple(n * 72 for n in page), args.margin * 72,
+                converter=args.converter,
+                dpi=args.dpi if args.dpi is not None else MEASUREMENT_DPI,
+                contrast=args.contrast, block_size=args.block_size,
+                charset=args.charset, characters=args.characters,
+                font_size=args.font_size if args.font_size is not None else 12,
+                leading_override=args.leading_em,
+            )
+            return 0
+        if args.font_size is not None or args.leading_em is not None or \
+                args.text_output is not None or args.profile_output is not None:
+            parser.error("--font-size, --leading-em, --text-output, and --profile-output require --image")
+        if is_pdf and (args.page_size is not None or args.landscape):
+            parser.error("PDF input preserves each source page's size and orientation")
         if is_pdf and args.palette is None and args.font.resolve() != Path(DEFAULT_FONT).resolve():
             parser.error("PDF input with a non-default --font requires its matching --palette")
         if not is_pdf and (
-            args.converter is not None or args.dpi != DEFAULT_DPI or
+            args.converter is not None or args.dpi is not None or
             args.contrast != "0" or args.block_size is not None or
-            args.charset is not None or args.characters is not None or args.palette is not None
+            args.charset is not None or args.characters is not None
         ):
-            parser.error("PDF conversion options can only be used with PDF input")
+            parser.error("image/PDF conversion options can only be used with raster or PDF input")
         create_pdf(
             args.input, args.output, args.font, tuple(n * 72 for n in page),
-            args.margin * 72, converter=args.converter, dpi=args.dpi,
+            args.margin * 72, converter=args.converter,
+            dpi=args.dpi if args.dpi is not None else DEFAULT_DPI,
             contrast=args.contrast, block_size=args.block_size, charset=args.charset,
             characters=args.characters, palette=args.palette
         )

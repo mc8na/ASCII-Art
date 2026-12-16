@@ -651,16 +651,33 @@ static bool readBlockRow(Image *img, size_t block, size_t columns,
     return true;
 }
 
+static bool scaledDimensions(size_t width, size_t height, size_t block,
+                             long double rowRatio, size_t *columns, size_t *rows)
+{
+    if (!width || !height || !block || !(rowRatio > 0) || rowRatio > 2)
+        return false;
+    *columns = 1 + (width - 1) / block;
+    size_t blockRows = 1 + (height - 1) / block;
+    long double scaledRows = (long double)blockRows * rowRatio + 0.5L;
+    if (scaledRows > (long double)SIZE_MAX)
+        return false;
+    *rows = (size_t)scaledRows;
+    if (!*rows)
+        *rows = 1;
+    return true;
+}
+
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                               bool contrast, size_t block, bool legacyPalette,
                               const CharacterPaletteEntry *palette, size_t paletteCount,
                               long double rowRatio)
 {
-    size_t columns = 1 + (img->width - 1) / block;
+    size_t columns, rows;
+    if (!scaledDimensions(img->width, img->height, block, rowRatio, &columns, &rows)) {
+        fprintf(stderr, "Invalid scaled image dimensions\n");
+        return false;
+    }
     size_t blockRows = 1 + (img->height - 1) / block;
-    size_t rows = (size_t)((long double)blockRows * rowRatio + 0.5L);
-    if (!rows)
-        rows = 1;
     if (columns > SIZE_MAX / sizeof(long double)) {
         fprintf(stderr, "Image row is too large\n");
         return false;
@@ -883,6 +900,25 @@ static bool readProfileMetric(FILE *fp, const char *expected, long double *value
     return true;
 }
 
+static bool readProfileNumber(FILE *fp, const char *expected, long double maximum)
+{
+    char field[32], text[64], *end;
+    if (fscanf(fp, "%31s %63s", field, text) != 2 || strcmp(field, expected) != 0)
+        return false;
+    errno = 0;
+    long double parsed = strtold(text, &end);
+    if (errno == ERANGE || *end || !(parsed > 0) || parsed > maximum)
+        return false;
+    return true;
+}
+
+static bool readProfileText(FILE *fp, const char *expected)
+{
+    char field[32], value[128];
+    return fscanf(fp, "%31s %127s", field, value) == 2 &&
+           strcmp(field, expected) == 0;
+}
+
 static bool readProfileHash(FILE *fp)
 {
     char field[32], digest[65];
@@ -905,16 +941,26 @@ static bool loadPaletteProfile(const char *filename, PaletteProfile *profile)
     }
 
     char magic[32];
-    unsigned int version, fontSize, dpi;
+    unsigned int version, dpi;
     bool valid = fscanf(fp, "%31s %u", magic, &version) == 2 &&
-                 strcmp(magic, "ASCIIART-PALETTE") == 0 && version == 1 &&
-                 readProfileInteger(fp, "font_size", &fontSize) && fontSize > 0 &&
-                 fontSize <= 1000 &&
-                 readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
-                 readProfileHash(fp) &&
-                 readProfileMetric(fp, "advance", &profile->advance) &&
-                 readProfileMetric(fp, "leading", &profile->leading) &&
-                 profile->advance / profile->leading <= 2;
+                 strcmp(magic, "ASCIIART-PALETTE") == 0 &&
+                 (version == 1 || version == 2);
+    if (valid && version == 1) {
+        unsigned int fontSize;
+        valid = readProfileInteger(fp, "font_size", &fontSize) && fontSize > 0 &&
+                fontSize <= 1000 &&
+                readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
+                readProfileHash(fp);
+    } else if (valid) {
+        valid = readProfileNumber(fp, "font_size", 1000) &&
+                readProfileInteger(fp, "dpi", &dpi) && dpi > 0 && dpi <= 1200 &&
+                readProfileHash(fp) && readProfileText(fp, "renderer") &&
+                readProfileText(fp, "metrics_source");
+    }
+    valid = valid &&
+            readProfileMetric(fp, "advance", &profile->advance) &&
+            readProfileMetric(fp, "leading", &profile->leading) &&
+            profile->advance / profile->leading <= 2;
     if (!valid) {
         fprintf(stderr, "Invalid palette profile '%s'\n", filename);
         fclose(fp);
@@ -1030,8 +1076,69 @@ static bool buildPalette(const char *preset, const char *customCharacters,
     return false;
 }
 
+static bool parsePositiveSize(const char *text, size_t *value)
+{
+    char *end;
+    errno = 0;
+    uintmax_t parsed = strtoumax(text, &end, 10);
+    if (!isdigit((unsigned char)text[0]) || *end || errno == ERANGE ||
+        parsed == 0 || parsed > SIZE_MAX)
+        return false;
+    *value = (size_t)parsed;
+    return true;
+}
+
+static bool parsePositiveMetric(const char *text, long double *value)
+{
+    char *end;
+    errno = 0;
+    long double parsed = strtold(text, &end);
+    if (*end || errno == ERANGE || !(parsed > 0) || parsed > 10)
+        return false;
+    *value = parsed;
+    return true;
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && strcmp(argv[1], "--grid-dimensions") == 0) {
+        size_t width, height, block, columns, rows;
+        long double advance, leading;
+        if (argc != 7 ||
+            !parsePositiveSize(argv[2], &width) ||
+            !parsePositiveSize(argv[3], &height) ||
+            !parsePositiveSize(argv[4], &block) ||
+            !parsePositiveMetric(argv[5], &advance) ||
+            !parsePositiveMetric(argv[6], &leading) ||
+            advance / leading > 2 ||
+            !scaledDimensions(width, height, block, advance / leading, &columns, &rows)) {
+            fprintf(stderr, "Usage: %s --grid-dimensions WIDTH HEIGHT BLOCK ADVANCE LEADING\n",
+                    argv[0]);
+            return 1;
+        }
+        if (printf("%zu %zu\n", columns, rows) < 0) {
+            fprintf(stderr, "Error writing scaled image dimensions\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--dimensions") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --dimensions <input_image_file>\n", argv[0]);
+            return 1;
+        }
+        Image img = {0};
+        bool success = readImage(argv[2], &img);
+        if (success && printf("%zu %zu\n", img.width, img.height) < 0) {
+            fprintf(stderr, "Error writing image dimensions\n");
+            success = false;
+        }
+        if (img.luminance && fclose(img.luminance) != 0) {
+            fprintf(stderr, "Error closing temporary image data\n");
+            success = false;
+        }
+        return success ? 0 : 1;
+    }
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> "
                         "[--block-size N | --legacy] [--charset legacy|measured|balanced | "
