@@ -129,7 +129,8 @@ def measure_glyphs(font, font_size=FONT_SIZE, dpi=DPI, leading_em=FALLBACK_LEADI
     pixel_height = math.ceil(page_height * scale)
     if (pixel_width > 32767 or pixel_height > 32767 or
             pixel_width * pixel_height > MAX_MEASUREMENT_PIXELS):
-        raise ValueError("font size and DPI exceed the supported measurement raster limits")
+        raise ValueError("font size and DPI exceed the supported measurement raster limits; "
+                         "reduce --dpi or the font size")
     pdf_stream = BytesIO()
     pdf = canvas.Canvas(pdf_stream, pagesize=(page_width, page_height), pageCompression=0)
 
@@ -163,7 +164,8 @@ def measure_glyphs(font, font_size=FONT_SIZE, dpi=DPI, leading_em=FALLBACK_LEADI
                 total += sum(row)
                 pixels += len(row) // pixmap.n
             if not pixels:
-                raise ValueError(f"empty rendered cell for character code {code}")
+                raise ValueError(f"empty rendered cell for character code {code}; "
+                                 "increase --dpi or the font size")
             average_brightness = total / (pixels * pixmap.n * 255)
             darkness = round((1 - average_brightness) * MAX_DARKNESS)
             result.append((code, darkness))

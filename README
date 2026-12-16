@@ -11,7 +11,7 @@ on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Run:
-./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE]
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range]
 
 By default, each pixel starts as one 1x1 block. --block-size N averages NxN
 blocks first, reducing the number of columns to ceil(width/N); partial blocks
@@ -29,6 +29,13 @@ full range; a uniform-luminance image is unchanged. Both modes map darker
 pixels to denser characters. Mode 1 previously inverted the mapping instead.
 Both modes use exact integer brightness quantization; a small number of
 mode-0 characters may differ from earlier versions at brightness boundaries.
+The standalone converter defaults to `--tone-map absolute`, preserving its
+original mapping. `--tone-map palette-range` instead maps the original image's
+minimum and maximum luminance to the selected palette's darkest and lightest
+measured glyphs. It includes contrast stretching, so the 0/1 mode makes no
+difference for nonuniform images. Uniform images use absolute matching.
+With `--charset legacy`, palette-range uses the legacy characters but selects
+them by measured glyph darkness rather than the legacy fixed thresholds.
 
 Character palettes:
 
@@ -155,14 +162,36 @@ dimensions, measures all 95 printable ASCII glyphs in the selected font at
 the final output size, and writes a matching PDF, rectangular text grid, and
 palette profile. With `photo.pdf` as output, the defaults are `photo.txt` and
 `photo.profile`; use `--text-output` and `--profile-output` to choose other
-paths. It defaults to DejaVu Sans Mono, a 12 pt target, 300 DPI measurement,
+paths. It defaults to DejaVu Sans Mono, 300 DPI measurement,
 Letter page, and 0.5-inch margins. Leading is derived from the font's vertical
 metrics using the precedence above; `--leading-em` overrides it.
 
-If `--block-size` is omitted, the workflow selects the smallest pixel averaging
-block that lets the grid fit at the target 12 pt size, preserving as much
-detail as possible. An explicit `--block-size` takes precedence; the font
-shrinks only if that grid will not fit. `--font-size` sets a different target.
+By default, the workflow uses 1x1 pixel blocks and fits the font size to the
+page, preserving maximum detail. Font-based vertical aspect correction still
+averages rows, so this is not exactly one character per source pixel. If the
+text is too small, rerun with `--block-size N` to average NxN blocks and fit
+the smaller grid at a larger size, for example:
+
+python3 ascii_pdf.py photo.png reduced.pdf --image --block-size 2
+
+The workflow warns when the fitted font size is below 4 pt. If `--font-size`
+is explicitly supplied without `--block-size`, it instead selects the smallest
+block that fits at that target size, as before. When both are supplied, the
+specified block takes precedence and the font shrinks only if needed to fit.
+For example, use `--font-size 12` to restore the previous automatic reduction.
+The palette measurement supports sizes up to 1000 pt and has finite raster
+limits. If a cell is too small to measure, increase `--dpi`, use a larger
+page, or increase the block size. For an oversized measurement, reduce
+`--dpi` or use a smaller page, larger margins, or an explicit `--font-size`.
+By default, image mode maps the original image's brightness range to the
+selected palette's measured darkness range. The brightest pixels map to its
+lightest glyph (usually a space), and the darkest to its darkest glyph;
+averaging can soften extremes. This preserves relative detail rather than
+absolute brightness and includes the effect of `--contrast 1`. A uniform image
+uses absolute matching because it has no brightness range. Use
+`--tone-map absolute` to restore the previous absolute-darkness matching;
+`--contrast 1` then stretches brightness to the full black-to-white range as
+before. Text-to-PDF and PDF-to-PDF behavior is unchanged.
 The emitted profile records the actual final point size and rasterizer
 versions. Re-render the `.txt` at the matched size and spacing with:
 

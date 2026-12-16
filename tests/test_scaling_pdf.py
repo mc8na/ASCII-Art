@@ -189,14 +189,27 @@ class PDFTests(unittest.TestCase):
         self.assertTrue(profile_path.is_file())
         rows = text_path.read_text(encoding="ascii").splitlines()
         self.assertTrue(rows)
-        self.assertLess(len(rows[0]), 256)
+        self.assertEqual(len(rows[0]), 256)
+        self.assertEqual(len(rows), 132)
         self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
+        self.assertIn(b"--block-size", result.stderr)
 
         metadata = {}
         for line in profile_path.read_text(encoding="ascii").splitlines()[1:8]:
             key, value = line.split(maxsplit=1)
             metadata[key] = value
-        self.assertEqual(metadata["font_size"], "12")
+        fitted_size = float(metadata["font_size"])
+        self.assertGreater(fitted_size, 0)
+        self.assertLess(fitted_size, 4)
+        from reportlab.pdfbase.ttfonts import TTFont
+        font = TTFont("TestFit", str(FONT))
+        advance = font.face.charWidths[ord("M")] / 1000
+        x_min, y_min, x_max, y_max = (value / 1000 for value in font.face.bbox)
+        expected_size = min(
+            540 / (256 * advance + max(0, -x_min) + max(0, x_max - advance)),
+            720 / (131 * float(metadata["leading"]) + y_max - y_min),
+        )
+        self.assertAlmostEqual(fitted_size, expected_size)
         self.assertEqual(metadata["dpi"], "300")
         self.assertEqual(metadata["leading"], "1.1640625")
         self.assertTrue(metadata["renderer"].startswith("reportlab-"))
@@ -210,7 +223,7 @@ class PDFTests(unittest.TestCase):
             if text.strip() else None
         )
         self.assertTrue(sizes)
-        self.assertTrue(all(abs(size - 12) < 1e-6 for size in sizes))
+        self.assertTrue(all(abs(size - fitted_size) < 1e-5 for size in sizes))
 
         reused = Path(self.tmp.name) / "reused.pdf"
         reuse_result = subprocess.run(
@@ -261,7 +274,7 @@ class PDFTests(unittest.TestCase):
         self.write_black_ppm(self.input, 128, 128)
         result = self.convert(
             "--image", "--converter", str(self.converter),
-            "--block-size", "1", "--page-size", "4x4"
+            "--block-size", "1", "--font-size", "12", "--page-size", "4x4"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
@@ -282,6 +295,102 @@ class PDFTests(unittest.TestCase):
             capture_output=True, timeout=30
         )
         self.assertEqual(reuse_result.returncode, 0, reuse_result.stderr)
+
+    def test_manual_reduction_increases_fitted_font_size(self):
+        self.input = Path(self.tmp.name) / "image.ppm"
+        self.write_black_ppm(self.input, 128, 128)
+        options = ("--image", "--converter", str(self.converter))
+        result = self.convert(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original_profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
+        original_size = float(next(line.split()[1] for line in original_profile.splitlines()
+                                   if line.startswith("font_size ")))
+
+        result = self.convert(*options, "--block-size", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
+        reduced_size = float(next(line.split()[1] for line in profile.splitlines()
+                                  if line.startswith("font_size ")))
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(rows[0]), 64)
+        self.assertEqual(len(rows), 33)
+        self.assertGreater(reduced_size, original_size)
+        self.assertGreater(reduced_size, 12)
+        self.assertNotIn(b"Warning:", result.stderr)
+
+        result = self.convert(*options, "--block-size", "2", "--font-size", "12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
+        self.assertIn("\nfont_size 12\n", profile)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(rows[0]), 64)
+
+    def test_explicit_font_size_selects_reduction(self):
+        self.input = Path(self.tmp.name) / "image.ppm"
+        self.write_black_ppm(self.input, 256, 256)
+        result = self.convert("--image", "--converter", str(self.converter), "--font-size", "12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertLess(len(rows[0]), 256)
+        profile = self.output.with_suffix(".profile").read_text(encoding="ascii")
+        self.assertIn("\nfont_size 12\n", profile)
+
+    def test_image_tone_map_preserves_details_and_has_absolute_opt_out(self):
+        self.input = Path(self.tmp.name) / "tones.ppm"
+        pixels = bytes((58, 50, 44, 244, 149, 89, 247, 247, 247))
+        self.input.write_bytes(b"P6\n3 8\n255\n" + pixels * 8)
+        options = ("--image", "--converter", str(self.converter),
+                   "--font-size", "12", "--block-size", "1")
+        result = self.convert(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertTrue(all(row == rows[0] for row in rows))
+        self.assertEqual(rows[0][-1], " ")
+        self.assertEqual(len(set(rows[0])), 3)
+        self.assertEqual(PdfReader(self.output).pages[0].extract_text().splitlines(), rows)
+
+        contrast = self.convert(*options, "--contrast", "1")
+        self.assertEqual(contrast.returncode, 0, contrast.stderr)
+        self.assertEqual(self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines(),
+                         rows)
+
+        result = self.convert(*options, "--tone-map", "absolute")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        absolute = self.output.with_suffix(".txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(absolute[0][0], absolute[0][1])
+        self.assertNotEqual(absolute[0][-1], " ")
+
+    def test_unmeasurable_fitted_size_reports_error_without_replacing_outputs(self):
+        self.input = Path(self.tmp.name) / "image.ppm"
+        self.write_black_ppm(self.input, 128, 128)
+        paths = (self.output, self.output.with_suffix(".txt"), self.output.with_suffix(".profile"))
+        for path in paths:
+            path.write_bytes(b"keep")
+        result = self.convert(
+            "--image", "--converter", str(self.converter),
+            "--page-size", "4x4", "--dpi", "1"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"empty rendered cell", result.stderr)
+        self.assertIn(b"increase --dpi or the font size", result.stderr)
+        self.assertTrue(all(path.read_bytes() == b"keep" for path in paths))
+
+        self.write_black_ppm(self.input, 1, 1)
+        result = self.convert(
+            "--image", "--converter", str(self.converter), "--page-size", "200x200"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"1000 pt measurement limit", result.stderr)
+        self.assertTrue(all(path.read_bytes() == b"keep" for path in paths))
+
+        result = self.convert(
+            "--image", "--converter", str(self.converter),
+            "--page-size", "10x10", "--dpi", "1200"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"measurement raster limits", result.stderr)
+        self.assertIn(b"reduce --dpi", result.stderr)
+        self.assertTrue(all(path.read_bytes() == b"keep" for path in paths))
 
     def test_pdf_preserves_grid_font_and_page_bounds(self):
         lines = ["@  x ", " `+  ", " xx @"]

@@ -104,6 +104,47 @@ class PPMCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"xxx\n")
 
+    def test_palette_range_maps_image_extremes_and_intermediate_tones(self):
+        image = self.directory / "tones.ppm"
+        for maximum, scale in ((255, 1), (65535, 257)):
+            width = 1 if maximum == 255 else 2
+            samples = b"".join((value * scale).to_bytes(width, "big") * 3
+                               for value in (40, 145, 250))
+            image.write_bytes(f"P6\n3 1\n{maximum}\n".encode() + samples)
+            for geometry in ("--legacy", "--block-size"):
+                geometry_args = (geometry, "1") if geometry == "--block-size" else (geometry,)
+                for contrast in ("0", "1"):
+                    with self.subTest(maximum=maximum, geometry=geometry, contrast=contrast):
+                        result = self.run_ppm(
+                            image, self.output, contrast, *geometry_args,
+                            "--characters", " .@", "--tone-map", "palette-range"
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.output.read_bytes(), b"@. \n")
+
+    def test_palette_range_uses_selected_palette_and_uniform_falls_back_to_absolute(self):
+        image = self.directory / "tones.ppm"
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([40] * 3 + [250] * 3))
+        for characters, expected in ((".@", b"@.\n"), ("x", b"xx\n")):
+            result = self.run_ppm(image, self.output, "0", "--legacy",
+                                  "--characters", characters, "--tone-map", "palette-range")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.output.read_bytes(), expected)
+
+        result = self.run_ppm(image, self.output, "0", "--legacy",
+                              "--charset", "legacy", "--tone-map", "palette-range")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"@`\n")
+
+        image.write_bytes(b"P6\n2 1\n255\n" + bytes([250] * 6))
+        arguments = (image, self.output, "0", "--legacy", "--characters", " .@")
+        result = self.run_ppm(*arguments, "--tone-map", "absolute")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = self.output.read_bytes()
+        result = self.run_ppm(*arguments, "--tone-map", "palette-range")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), expected)
+
     def test_invalid_character_sets_report_errors(self):
         image = self.directory / "invalid-palette.ppm"
         image.write_bytes(b"P6\n1 1\n255\n\x00\x00\x00")

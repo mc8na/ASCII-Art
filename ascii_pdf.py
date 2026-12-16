@@ -193,7 +193,8 @@ def grid_fit_size(rows, font, page, margin, leading=LEADING):
     return grid_fit_size_dimensions(len(rows[0]), len(rows), font, page, margin, leading)
 
 
-def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=None):
+def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=None,
+              image_mode=False):
     advance = font.face.charWidths[ord("M")] / 1000
     x_min, y_min, x_max, y_max = (v / 1000 for v in font.face.bbox)
     left = max(0, -x_min)
@@ -210,7 +211,9 @@ def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=Non
     else:
         size = fit_size
     if size < 4:
-        print(f"Warning: fitted font size is {size:.2f} pt and may be difficult to read", file=sys.stderr)
+        hint = "; rerun with a larger --block-size to reduce detail" if image_mode else ""
+        print(f"Warning: fitted font size is {size:.2f} pt and may be difficult to read{hint}",
+              file=sys.stderr)
 
     x = (page[0] - width_units * size) / 2 + left * size
     baseline = (page[1] + height_units * size) / 2 - y_max * size
@@ -225,14 +228,15 @@ def draw_grid(rows, pdf, font, page, margin, *, leading=LEADING, locked_size=Non
     pdf.showPage()
 
 
-def render(rows, output, font_path, page, margin, palette_path=None):
+def render(rows, output, font_path, page, margin, palette_path=None, *, image_mode=False):
     canvas, font = load_pdf_backend(font_path)
     profile = validate_palette_font(font, font_path, palette_path) if palette_path else None
     pdf = canvas.Canvas(str(output) if isinstance(output, Path) else output, pagesize=page)
     draw_grid(
         rows, pdf, font, page, margin,
         leading=profile.leading if profile else LEADING,
-        locked_size=profile.font_size if profile else None
+        locked_size=profile.font_size if profile else None,
+        image_mode=image_mode,
     )
     pdf.save()
 
@@ -418,7 +422,7 @@ def commit_output(source, destination):
 def create_image_pdf(input_path, output_path, text_path, profile_path, font_path,
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
-                     font_size=12, leading_override=None):
+                     font_size=None, leading_override=None, tone_map="palette-range"):
     from measure_palette import font_leading
 
     converter = converter or Path(__file__).with_name("ppm-ascii")
@@ -427,10 +431,12 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
         raise ValueError("image-to-PDF input must be a regular image file")
     if not 1 <= dpi <= 1200:
         raise ValueError("measurement DPI must be between 1 and 1200")
-    if not math.isfinite(font_size) or not 0 < font_size <= 1000:
+    if font_size is not None and (not math.isfinite(font_size) or not 0 < font_size <= 1000):
         raise ValueError("target font size must be greater than 0 and at most 1000 pt")
     if block_size is not None and block_size <= 0:
         raise ValueError("block size must be positive")
+    if tone_map not in ("absolute", "palette-range"):
+        raise ValueError("tone map must be absolute or palette-range")
 
     _, font = load_pdf_backend(font_path)
     leading, metric_source = font_leading(font_path, leading_override)
@@ -445,7 +451,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             raise ValueError(f"unable to stage image input '{input_path}': {exc}") from exc
 
         width, height = image_dimensions(converter, staged_image)
-        if block_size is None:
+        if block_size is None and font_size is not None:
             low, high = 1, max(width, height)
             while low < high:
                 candidate = (low + high) // 2
@@ -459,17 +465,22 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
                     low = candidate + 1
             chosen_block = low
         else:
-            chosen_block = block_size
+            chosen_block = block_size if block_size is not None else 1
 
         columns, rows = converter_grid_dimensions(
             converter, width, height, chosen_block, advance, leading
         )
         fit_size = grid_fit_size_dimensions(columns, rows, font, page, margin, leading)
-        if block_size is None and fit_size + 1e-8 < font_size:
+        if block_size is None and font_size is not None and fit_size + 1e-8 < font_size:
             raise ValueError("page is too small to fit even a single image cell at the target font size")
-        measured_size = min(font_size, fit_size)
+        measured_size = min(font_size, fit_size) if font_size is not None else fit_size
         if measured_size <= 0 or not math.isfinite(measured_size):
             raise ValueError("image grid cannot fit inside the selected page and margins")
+        if measured_size > 1000:
+            raise ValueError(
+                "fitted font size exceeds the 1000 pt measurement limit; "
+                "use a smaller page, larger margins, or an explicit --font-size"
+            )
 
         palette_path = work_dir / "palette.profile"
         report_path = work_dir / "palette-report.txt"
@@ -497,6 +508,8 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             conversion.extend(("--charset", charset))
         if characters is not None:
             conversion.extend(("--characters", characters))
+        if tone_map == "palette-range":
+            conversion.extend(("--tone-map", tone_map))
         run_converter(conversion, "convert the image to ASCII")
         converted_rows = read_grid(staged_text)
         if (len(converted_rows[0]) != columns or len(converted_rows) != rows):
@@ -506,7 +519,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             )
 
         staged_pdf = work_dir / "image.pdf"
-        render(converted_rows, staged_pdf, font_path, page, margin, palette_path)
+        render(converted_rows, staged_pdf, font_path, page, margin, palette_path, image_mode=True)
         commit_sources = (
             (staged_text, text_path),
             (palette_path, profile_path),
@@ -571,16 +584,18 @@ def main():
     parser.add_argument("--dpi", type=int,
                         help=f"rasterization DPI (default: {DEFAULT_DPI} for PDF, {MEASUREMENT_DPI} for image)")
     parser.add_argument("--contrast", choices=("0", "1"), default="0",
-                        help="contrast mode for raster input (default: 0)")
+                        help="contrast mode for raster input (default: 0; palette-range already stretches contrast)")
     parser.add_argument("--block-size", type=int,
-                        help="pixel averaging block (default: auto-fit target font size for image, about 120 PDF columns)")
+                        help="pixel averaging block (image default: 1, or auto-fit with --font-size; PDF default: about 120 columns)")
     parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
                         help="character palette for image/PDF input")
     parser.add_argument("--characters", help="custom measured character subset for image/PDF input")
     parser.add_argument("--palette", type=Path,
                         help="measured palette profile for text/PDF input and its selected font")
     parser.add_argument("--font-size", type=float,
-                        help="image mode: target font size in points (default: 12)")
+                        help="image mode: target font size in points (default: fit the grid to the page)")
+    parser.add_argument("--tone-map", choices=("palette-range", "absolute"),
+                        help="image mode: map image tones to the palette range (default) or match absolute darkness")
     parser.add_argument("--leading-em", type=float,
                         help="image mode: override font-derived line spacing in em")
     parser.add_argument("--text-output", type=Path,
@@ -621,13 +636,14 @@ def main():
                 dpi=args.dpi if args.dpi is not None else MEASUREMENT_DPI,
                 contrast=args.contrast, block_size=args.block_size,
                 charset=args.charset, characters=args.characters,
-                font_size=args.font_size if args.font_size is not None else 12,
+                font_size=args.font_size,
                 leading_override=args.leading_em,
+                tone_map=args.tone_map if args.tone_map is not None else "palette-range",
             )
             return 0
-        if args.font_size is not None or args.leading_em is not None or \
+        if args.font_size is not None or args.leading_em is not None or args.tone_map is not None or \
                 args.text_output is not None or args.profile_output is not None:
-            parser.error("--font-size, --leading-em, --text-output, and --profile-output require --image")
+            parser.error("--font-size, --leading-em, --tone-map, --text-output, and --profile-output require --image")
         if is_pdf and (args.page_size is not None or args.landscape):
             parser.error("PDF input preserves each source page's size and orientation")
         if is_pdf and args.palette is None and args.font.resolve() != Path(DEFAULT_FONT).resolve():
