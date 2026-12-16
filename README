@@ -185,6 +185,10 @@ Measured palettes are cached under `$XDG_CACHE_HOME/ascii-art/palettes` (or
 `~/.cache/ascii-art/palettes` when `XDG_CACHE_HOME` is unset). Cache entries are
 keyed by font and measurement settings and are revalidated before use. Use
 `--no-palette-cache` to bypass both cache reads and writes.
+The tool attempts to restore the PDF, text, and profile outputs on commit
+errors; if restoration itself fails, it retains the backup and reports its
+path. Replacing the three files is not atomic across process crashes or power
+loss.
 
 By default, the workflow uses 1x1 pixel blocks and fits the font size to the
 page, preserving maximum detail. Font-based vertical aspect correction still

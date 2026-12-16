@@ -542,6 +542,43 @@ class PDFTests(unittest.TestCase):
             alternate = ascii_pdf.palette_cache_path(ALTERNATE_FONT, 12, 300, 1.2, "hhea")
             self.assertNotEqual(alternate, baseline)
 
+    def test_image_outputs_roll_back_when_a_replacement_fails(self):
+        directory = Path(self.tmp.name)
+        text_output = directory / "image.txt"
+        profile_output = directory / "image.profile"
+        pdf_output = directory / "image.pdf"
+        sources = []
+        for name, destination in (("new text", text_output),
+                                  ("new profile", profile_output),
+                                  ("new pdf", pdf_output)):
+            source = directory / f"staged-{name.split()[1]}"
+            source.write_bytes(name.encode("ascii"))
+            sources.append((source, destination))
+
+        original_commit = ascii_pdf.commit_output
+        for fail_at in (1, 2, 3):
+            with self.subTest(fail_at=fail_at):
+                text_output.unlink(missing_ok=True)
+                profile_output.write_bytes(b"old profile")
+                pdf_output.write_bytes(b"old pdf")
+                calls = 0
+
+                def fail_at_position(source, destination):
+                    nonlocal calls
+                    calls += 1
+                    if calls == fail_at:
+                        raise OSError("injected replacement failure")
+                    original_commit(source, destination)
+
+                with patch.object(ascii_pdf, "commit_output", side_effect=fail_at_position):
+                    with self.assertRaisesRegex(OSError, "injected replacement failure"):
+                        ascii_pdf.commit_outputs(tuple(sources))
+
+                self.assertFalse(text_output.exists())
+                self.assertEqual(profile_output.read_bytes(), b"old profile")
+                self.assertEqual(pdf_output.read_bytes(), b"old pdf")
+                self.assertFalse(list(directory.glob(".ascii-backup-*")))
+
     def test_image_workflow_writes_a_locked_text_pdf_and_profile(self):
         self.input = Path(self.tmp.name) / "image.ppm"
         self.output = Path(self.tmp.name) / "image.pdf"

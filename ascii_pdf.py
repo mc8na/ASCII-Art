@@ -501,6 +501,91 @@ def commit_output(source, destination):
             os.unlink(temporary)
 
 
+def snapshot_output(destination):
+    try:
+        existing = destination.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode):
+        raise ValueError(f"output '{destination}' must be a regular file, not a symlink or device")
+
+    fd, temporary = tempfile.mkstemp(prefix=".ascii-backup-", dir=destination.parent)
+    os.close(fd)
+    os.unlink(temporary)
+    try:
+        os.link(destination, temporary, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        fd, temporary = tempfile.mkstemp(prefix=".ascii-backup-", dir=destination.parent)
+        os.close(fd)
+        try:
+            shutil.copy2(destination, temporary)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+            raise
+    if not stat.S_ISREG(Path(temporary).lstat().st_mode):
+        os.unlink(temporary)
+        raise ValueError(f"unable to safely preserve output '{destination}'")
+    return Path(temporary)
+
+
+def remove_backup(backup):
+    if backup is None:
+        return
+    try:
+        backup.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"Warning: unable to remove output backup '{backup}': {exc}", file=sys.stderr)
+
+
+def commit_outputs(sources):
+    backups = []
+    try:
+        for _, destination in sources:
+            backups.append((destination, snapshot_output(destination)))
+    except BaseException:
+        for _, backup in backups:
+            remove_backup(backup)
+        raise
+
+    committed = []
+    retained_backups = set()
+    try:
+        for source, destination in sources:
+            commit_output(source, destination)
+            committed.append(destination)
+    except BaseException:
+        for destination, backup in reversed(backups):
+            if destination not in committed:
+                continue
+            try:
+                if backup is None:
+                    try:
+                        destination.unlink()
+                    except FileNotFoundError:
+                        pass
+                else:
+                    os.replace(backup, destination)
+            except OSError as exc:
+                if backup is not None:
+                    retained_backups.add(backup)
+                    print(
+                        f"Warning: unable to restore '{destination}'; backup retained at "
+                        f"'{backup}': {exc}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"Warning: unable to remove new output '{destination}': {exc}",
+                          file=sys.stderr)
+        raise
+    finally:
+        for _, backup in backups:
+            if backup not in retained_backups:
+                remove_backup(backup)
+
+
 def create_image_pdf(input_path, output_path, text_path, profile_path, font_path,
                      page, margin, *, converter=None, dpi=MEASUREMENT_DPI,
                      contrast="0", block_size=None, charset=None, characters=None,
@@ -632,8 +717,7 @@ def create_image_pdf(input_path, output_path, text_path, profile_path, font_path
             (palette_path, profile_path),
             (staged_pdf, output_path),
         )
-        for source, destination in commit_sources:
-            commit_output(source, destination)
+        commit_outputs(commit_sources)
     return chosen_block, measured_size, columns, rows
 
 
