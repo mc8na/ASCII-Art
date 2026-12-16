@@ -746,7 +746,7 @@ def main():
                         help="convert the negative of image or PDF input")
     parser.add_argument("--block-size", type=int,
                         help="pixel averaging block (image default: 1, or auto-fit with --font-size; PDF default: about 120 columns)")
-    parser.add_argument("--charset", choices=("legacy", "measured", "balanced"),
+    parser.add_argument("--charset", choices=("measured", "balanced"),
                         help="character palette for image/PDF input")
     parser.add_argument("--characters", help="custom measured character subset for image/PDF input")
     parser.add_argument("--palette", type=Path,

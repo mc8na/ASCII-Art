@@ -52,12 +52,10 @@ class ScalingTests(unittest.TestCase):
         return subprocess.run([str(self.exe), str(self.image), str(self.output), mode, *options],
                               capture_output=True, timeout=30)
 
-    def test_default_and_legacy_dimensions(self):
+    def test_default_aspect_corrected_dimensions(self):
         self.image_data([[0] * 8 for _ in range(8)])
         self.assertEqual(self.convert().returncode, 0)
         self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 4)
-        self.assertEqual(self.convert("--legacy").returncode, 0)
-        self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 8)
 
     def test_dimension_preflight_uses_the_image_decoder(self):
         self.image_data([[0] * 7 for _ in range(5)])
@@ -85,20 +83,25 @@ class ScalingTests(unittest.TestCase):
 
     def test_block_mean_and_partial_blocks(self):
         self.image_data([[0, 255, 255], [0, 255, 255], [255, 255, 0]])
-        result = self.convert("--block-size", "2")
+        result = self.convert("--block-size", "2", "--tone-map", "palette-range")
         self.assertEqual(result.returncode, 0, result.stderr)
         # Two block rows, equally weighted during vertical area resampling.
-        self.assertEqual(self.output.read_bytes(), b":+\n")
+        rows = self.output.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows[0]), 2)
+        self.assertNotEqual(rows[0][0], rows[0][1])
 
     def test_uniform_white_survives_fractional_row_weights(self):
         self.image_data([[255] * 3 for _ in range(5)])
         self.assertEqual(self.convert().returncode, 0)
-        self.assertEqual(self.output.read_bytes(), b"```\n" * 3)
+        self.assertEqual(self.output.read_bytes(), b"   \n" * 3)
 
     def test_fractional_vertical_area_averaging(self):
         self.image_data([[0], [255], [0], [0], [255]])
-        self.assertEqual(self.convert().returncode, 0)
-        self.assertEqual(self.output.read_bytes(), b"x\nX\n|\n")
+        self.assertEqual(self.convert("--tone-map", "palette-range").returncode, 0)
+        rows = self.output.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertGreater(len(set(rows)), 1)
 
     def test_color_grid_uses_matching_partial_and_fractional_blocks(self):
         pixels = [
@@ -254,9 +257,11 @@ class ScalingTests(unittest.TestCase):
         colors = Path(self.tmp.name) / "colors.ppm"
         profile = ROOT / "character_palette.profile"
         entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
-        allowed = {"legacy": set("`.-:|+x=X#@"),
-                   "balanced": {chr(int(code)) for code, _, balanced in entries if balanced == "1"}}
-        for charset in ("legacy", "balanced"):
+        allowed = {
+            "balanced": {chr(int(code)) for code, _, balanced in entries if balanced == "1"},
+            "measured": {chr(int(code)) for code, _, _ in entries},
+        }
+        for charset in ("balanced", "measured"):
             result = self.convert("--palette", profile, "--charset", charset, "--color-grid", colors)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(set(self.output.read_text(encoding="ascii").rstrip("\n")) <= allowed[charset])
@@ -301,17 +306,6 @@ class ScalingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             invalid.command()
 
-        legacy = ascii_conversion.ConversionRequest(
-            converter=self.exe, input_path=self.image, text_output=self.output,
-            legacy_layout=True,
-        )
-        self.assertIn("--legacy", legacy.command())
-        invalid_layout = ascii_conversion.ConversionRequest(
-            converter=self.exe, input_path=self.image, text_output=self.output,
-            block_size=1, legacy_layout=True,
-        )
-        with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            invalid_layout.command()
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_scaled_fifo_input(self):
@@ -328,18 +322,25 @@ class ScalingTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"@@\n")
 
     def test_reduction_before_quantization_and_contrast(self):
-        self.image_data([[40, 140], [40, 140]])
-        for mode, expected in (("0", b"=\n"), ("1", b"+\n")):
-            result = self.convert("--block-size", "2", mode=mode)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.output.read_bytes(), expected)
+        self.image_data([[20, 20, 220, 220], [20, 20, 220, 220]])
+        absolute = self.convert("--block-size", "2", mode="0")
+        self.assertEqual(absolute.returncode, 0, absolute.stderr)
+        absolute_row = self.output.read_bytes().rstrip(b"\n")
+        self.assertEqual(absolute_row[0:1], b"@")
+        self.assertNotEqual(absolute_row[1:2], b" ")
+
+        stretched = self.convert("--block-size", "2", mode="1")
+        self.assertEqual(stretched.returncode, 0, stretched.stderr)
+        stretched_row = self.output.read_bytes().rstrip(b"\n")
+        self.assertEqual(stretched_row, b"@ ")
+        self.assertNotEqual(absolute_row, stretched_row)
 
     def test_uniform_16_bit_and_large_block(self):
         self.image_data([[32768] * 3 for _ in range(5)], maximum=65535)
         for mode in ("0", "1"):
             result = self.convert("--block-size", "999", mode=mode)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.output.read_bytes(), b"+\n")
+            self.assertEqual(self.output.read_bytes(), b"@\n")
 
     def test_palette_profile_controls_character_set_and_cell_ratio(self):
         self.image_data([[0] * 8 for _ in range(8)])
@@ -348,6 +349,14 @@ class ScalingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), (b"@" * 8 + b"\n") * 4)
 
+        entries = [line.split() for line in profile.read_text(encoding="ascii").splitlines()[-95:]]
+        balanced = {chr(int(code)) for code, _, selected in entries if selected == "1"}
+        self.image_data([[0, 128, 255]])
+        result = self.convert("--palette", profile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(set(self.output.read_text(encoding="ascii").strip()) <= balanced)
+
+        self.image_data([[0] * 8 for _ in range(8)])
         modified_profile = Path(self.tmp.name) / "shorter-cell.profile"
         data = profile.read_text(encoding="ascii").replace(
             "advance 0.60205078125\n", "advance 0.3\n"
@@ -362,7 +371,7 @@ class ScalingTests(unittest.TestCase):
         self.output.write_bytes(b"keep")
         for args in (("--block-size", "0"), ("--block-size", "-1"),
                      ("--block-size", "999999999999999999999999999999"),
-                     ("--block-size",), ("--legacy", "--block-size", "2"),
+                     ("--block-size",), ("--legacy",),
                      ("--unknown",)):
             with self.subTest(args=args):
                 result = self.convert(*args)

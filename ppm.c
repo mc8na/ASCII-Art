@@ -21,8 +21,6 @@
 
 #define PRINTABLE_ASCII_COUNT 95u
 
-static const char legacyCharacters[] = "`.-:|+x=X#@";
-
 typedef enum {
     READ_OK,
     READ_INVALID,
@@ -659,48 +657,6 @@ static ToneMapping toneMapping(const Image *img, bool contrast, bool paletteRang
     return tone;
 }
 
-static unsigned char selectCharacter(uint32_t luminance, const ToneMapping *tone,
-                                     const CharacterPaletteEntry *palette, size_t paletteCount)
-{
-    uint32_t darkness = tone->minDarkness +
-        (uint32_t)(((uint64_t)(tone->high - luminance) *
-                    (tone->maxDarkness - tone->minDarkness) +
-                    (tone->high - tone->low) / 2) / (tone->high - tone->low));
-    return selectMeasuredCharacter(darkness, palette, paletteCount);
-}
-
-static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img,
-                              const ToneMapping *tone, bool legacyPalette,
-                              const CharacterPaletteEntry *palette, size_t paletteCount)
-{
-    for (size_t y = 0; y < img->height; ++y) {
-        for (size_t x = 0; x < img->width; ++x) {
-            uint32_t luminance;
-            if (fread(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
-                fprintf(stderr, "Error reading temporary image data\n");
-                return false;
-            }
-            unsigned char character;
-            if (legacyPalette) {
-                size_t index = 10u - (size_t)(10ull * (luminance - tone->low) /
-                                               (tone->high - tone->low));
-                character = (unsigned char)legacyCharacters[index];
-            } else {
-                character = selectCharacter(luminance, tone, palette, paletteCount);
-            }
-            if (fputc(character, fp) == EOF) {
-                fprintf(stderr, "Error writing output file '%s'\n", filename);
-                return false;
-            }
-        }
-        if (fputc('\n', fp) == EOF) {
-            fprintf(stderr, "Error writing output file '%s'\n", filename);
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool readBlockRow(Image *img, size_t block, size_t columns,
                          size_t blockRow, long double *row)
 {
@@ -825,7 +781,7 @@ static unsigned char selectColorCharacter(const long double *target,
 }
 
 static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
-                              const ToneMapping *tone, size_t block, bool legacyPalette,
+                              const ToneMapping *tone, size_t block,
                               const CharacterPaletteEntry *palette, size_t paletteCount,
                               long double rowRatio, FILE *colors, bool paletteRange)
 {
@@ -917,13 +873,6 @@ static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
                     fprintf(stderr, "Error writing temporary color grid\n");
                     goto done;
                 }
-            } else if (legacyPalette) {
-                long double scaled = 10 * (value - tone->low) / (tone->high - tone->low);
-                scaled += 64 * LDBL_EPSILON * (1 + scaled);
-                if (scaled > 10)
-                    scaled = 10;
-                size_t index = 10u - (size_t)scaled;
-                character = (unsigned char)legacyCharacters[index];
             } else {
                 uint32_t darkness = tone->minDarkness +
                     (uint32_t)((tone->high - value) * (tone->maxDarkness - tone->minDarkness) /
@@ -950,7 +899,7 @@ done:
 }
 
 static bool writeImage(const char *filename, Image *img, bool contrast, bool paletteRange,
-                       bool legacy, size_t block, bool legacyPalette,
+                       size_t block,
                        const CharacterPaletteEntry *palette, size_t paletteCount,
                        long double rowRatio, FILE *colors)
 {
@@ -1039,10 +988,8 @@ static bool writeImage(const char *filename, Image *img, bool contrast, bool pal
     }
 
     ToneMapping tone = toneMapping(img, contrast, paletteRange, palette, paletteCount);
-    success = legacy ? writeLegacyPixels(fp, filename, img, &tone, legacyPalette,
-                                         palette, paletteCount) :
-                       writeScaledPixels(fp, filename, img, &tone, block, legacyPalette,
-                                         palette, paletteCount, rowRatio, colors, paletteRange);
+    success = writeScaledPixels(fp, filename, img, &tone, block, palette, paletteCount,
+                                rowRatio, colors, paletteRange);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -1200,10 +1147,9 @@ static bool loadPaletteProfile(const char *filename, PaletteProfile *profile)
 static bool buildPalette(const char *preset, const char *customCharacters,
                          const CharacterPaletteEntry *measured, size_t measuredCount,
                          const CharacterPaletteEntry *balanced, size_t balancedCount,
-                         bool *legacyPalette, const CharacterPaletteEntry **palette,
+                         const CharacterPaletteEntry **palette,
                          size_t *paletteCount, CharacterPaletteEntry *customPalette)
 {
-    *legacyPalette = false;
     if (customCharacters) {
         size_t length = strlen(customCharacters);
         bool seen[PRINTABLE_ASCII_COUNT] = {false};
@@ -1251,12 +1197,6 @@ static bool buildPalette(const char *preset, const char *customCharacters,
         return true;
     }
 
-    if (strcmp(preset, "legacy") == 0) {
-        *legacyPalette = true;
-        *palette = NULL;
-        *paletteCount = 0;
-        return true;
-    }
     if (strcmp(preset, "measured") == 0) {
         *palette = measured;
         *paletteCount = measuredCount;
@@ -1267,7 +1207,7 @@ static bool buildPalette(const char *preset, const char *customCharacters,
         *paletteCount = balancedCount;
         return true;
     }
-    fprintf(stderr, "Invalid charset '%s' (use legacy, measured, or balanced)\n", preset);
+    fprintf(stderr, "Invalid charset '%s' (use balanced or measured)\n", preset);
     return false;
 }
 
@@ -1336,7 +1276,7 @@ int main(int argc, char *argv[])
     }
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> "
-                        "[--block-size N | --legacy] [--charset legacy|measured|balanced | "
+                        "[--block-size N] [--charset balanced|measured | "
                         "--characters CHARS] [--palette FILE] "
                         "[--tone-map absolute|palette-range] [--invert]\n", argv[0]);
         return 1;
@@ -1346,17 +1286,15 @@ int main(int argc, char *argv[])
         return 1;
     }
     size_t block = 1;
-    bool legacy = false, blockSpecified = false;
+    bool blockSpecified = false;
     bool charsetSpecified = false, charactersSpecified = false, paletteSpecified = false;
     bool toneSpecified = false, paletteRange = false, invert = false;
-    const char *charset = "legacy";
+    const char *charset = "balanced";
     const char *customCharacters = NULL;
     const char *paletteFilename = NULL;
     const char *colorFilename = NULL;
     for (int i = 4; i < argc; ++i) {
-        if (strcmp(argv[i], "--legacy") == 0 && !legacy) {
-            legacy = true;
-        } else if (strcmp(argv[i], "--invert") == 0 && !invert) {
+        if (strcmp(argv[i], "--invert") == 0 && !invert) {
             invert = true;
         } else if (strcmp(argv[i], "--block-size") == 0 && !blockSpecified && i + 1 < argc) {
             const char *text = argv[++i];
@@ -1397,15 +1335,11 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
-    if (legacy && blockSpecified) {
-        fprintf(stderr, "--legacy and --block-size cannot be combined\n");
-        return 1;
-    }
     if (charsetSpecified && charactersSpecified) {
         fprintf(stderr, "--charset and --characters cannot be combined\n");
         return 1;
     }
-    if (colorFilename && (!paletteSpecified || legacy ||
+    if (colorFilename && (!paletteSpecified ||
                           argv[3][0] != '0' || strcmp(colorFilename, argv[2]) == 0)) {
         fprintf(stderr, "--color-grid requires a palette and no contrast stretching\n");
         return 1;
@@ -1425,22 +1359,13 @@ int main(int argc, char *argv[])
         balanced = profile.balanced;
         balancedCount = profile.balancedCount;
         rowRatio = profile.advance / profile.leading;
-        if (!charsetSpecified)
-            charset = "measured";
     }
 
-    bool legacyPalette;
     const CharacterPaletteEntry *palette;
     size_t paletteCount;
     CharacterPaletteEntry customPalette[PRINTABLE_ASCII_COUNT];
     if (!buildPalette(charset, customCharacters, measured, measuredCount,
-                      balanced, balancedCount, &legacyPalette, &palette,
-                      &paletteCount, customPalette))
-        return 1;
-    if ((paletteRange || colorFilename) && legacyPalette &&
-        !buildPalette(charset, legacyCharacters, measured, measuredCount,
-                      balanced, balancedCount, &legacyPalette, &palette,
-                      &paletteCount, customPalette))
+                      balanced, balancedCount, &palette, &paletteCount, customPalette))
         return 1;
 
     Image img = {.colorAware = colorFilename != NULL, .invert = invert};
@@ -1463,8 +1388,8 @@ int main(int argc, char *argv[])
         }
     }
     if (success)
-        success = writeImage(argv[2], &img, argv[3][0] == '1', paletteRange, legacy, block,
-                             legacyPalette, palette, paletteCount, rowRatio, colors);
+        success = writeImage(argv[2], &img, argv[3][0] == '1', paletteRange, block,
+                             palette, paletteCount, rowRatio, colors);
     if (colors && fclose(colors) != 0) {
         fprintf(stderr, "Error closing color grid '%s'\n", colorFilename);
         success = false;

@@ -11,7 +11,6 @@ class ConversionRequest:
     text_output: Path
     contrast: str = "0"
     block_size: int | None = None
-    legacy_layout: bool = False
     charset: str | None = None
     characters: str | None = None
     palette: Path | None = None
@@ -24,10 +23,8 @@ class ConversionRequest:
             raise ValueError("contrast must be 0 or 1")
         if self.block_size is not None and self.block_size <= 0:
             raise ValueError("block size must be positive")
-        if self.legacy_layout and self.block_size is not None:
-            raise ValueError("legacy layout and block size cannot be combined")
-        if self.charset is not None and self.charset not in ("legacy", "measured", "balanced"):
-            raise ValueError("charset must be legacy, measured, or balanced")
+        if self.charset is not None and self.charset not in ("measured", "balanced"):
+            raise ValueError("charset must be measured or balanced")
         if self.charset is not None and self.characters is not None:
             raise ValueError("charset and custom characters cannot be combined")
         if self.characters is not None and (
@@ -47,8 +44,6 @@ class ConversionRequest:
         command = [str(self.converter), str(self.input_path), str(self.text_output), self.contrast]
         if self.block_size is not None:
             command.extend(("--block-size", str(self.block_size)))
-        if self.legacy_layout:
-            command.append("--legacy")
         if self.charset is not None:
             command.extend(("--charset", self.charset))
         if self.characters is not None:

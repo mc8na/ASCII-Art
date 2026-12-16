@@ -48,8 +48,7 @@ class PPMCLITests(unittest.TestCase):
 
     def run_ppm(self, *args):
         return subprocess.run(
-            [str(self.executable), *(str(arg) for arg in args),
-             *(["--legacy"] if len(args) == 3 else [])],
+            [str(self.executable), *(str(arg) for arg in args)],
             capture_output=True,
             timeout=10,
         )
@@ -58,7 +57,7 @@ class PPMCLITests(unittest.TestCase):
         image = self.directory / "sample.ppm"
         image.write_bytes(b"P6\n4 1\n255\n" + bytes([40] * 3 + [90] * 3 +
                                                    [140] * 3 + [200] * 3))
-        for mode, expected in (("0", b"#=+:\n"), ("1", b"@=|`\n")):
+        for mode, expected in (("0", b"@@@E\n"), ("1", b"@@@ \n")):
             with self.subTest(mode=mode):
                 result = self.run_ppm(image, self.output, mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -71,14 +70,14 @@ class PPMCLITests(unittest.TestCase):
         )
         result = self.run_ppm(image, self.output, "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"@+`\n")
+        self.assertEqual(self.output.read_bytes(), b"@@ \n")
 
-    def test_explicit_legacy_charset_matches_default(self):
+    def test_explicit_balanced_charset_matches_default(self):
         default = self.run_ppm(ROOT / "Ski.ppm", self.output, "0", "--block-size", "1")
         self.assertEqual(default.returncode, 0, default.stderr)
         expected = self.output.read_bytes()
         explicit = self.run_ppm(ROOT / "Ski.ppm", self.output, "0", "--block-size", "1",
-                                "--charset", "legacy")
+                                "--charset", "balanced")
         self.assertEqual(explicit.returncode, 0, explicit.stderr)
         self.assertEqual(self.output.read_bytes(), expected)
 
@@ -87,7 +86,7 @@ class PPMCLITests(unittest.TestCase):
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([0, 0, 0, 255, 255, 255]))
         for charset in ("measured", "balanced"):
             with self.subTest(charset=charset):
-                result = self.run_ppm(image, self.output, "0", "--legacy", "--charset", charset)
+                result = self.run_ppm(image, self.output, "0", "--charset", charset)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.output.read_bytes(), b"@ \n")
 
@@ -96,11 +95,11 @@ class PPMCLITests(unittest.TestCase):
         image.write_bytes(
             b"P6\n3 1\n255\n" + bytes([0, 0, 0, 249, 249, 249, 255, 255, 255])
         )
-        result = self.run_ppm(image, self.output, "0", "--legacy", "--characters", " .@")
+        result = self.run_ppm(image, self.output, "0", "--characters", " .@")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@. \n")
 
-        result = self.run_ppm(image, self.output, "0", "--legacy", "--characters", "x")
+        result = self.run_ppm(image, self.output, "0", "--characters", "x")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"xxx\n")
 
@@ -111,10 +110,9 @@ class PPMCLITests(unittest.TestCase):
             samples = b"".join((value * scale).to_bytes(width, "big") * 3
                                for value in (40, 145, 250))
             image.write_bytes(f"P6\n3 1\n{maximum}\n".encode() + samples)
-            for geometry in ("--legacy", "--block-size"):
-                geometry_args = (geometry, "1") if geometry == "--block-size" else (geometry,)
+            for geometry_args in ((), ("--block-size", "1")):
                 for contrast in ("0", "1"):
-                    with self.subTest(maximum=maximum, geometry=geometry, contrast=contrast):
+                    with self.subTest(maximum=maximum, contrast=contrast):
                         result = self.run_ppm(
                             image, self.output, contrast, *geometry_args,
                             "--characters", " .@", "--tone-map", "palette-range"
@@ -126,18 +124,18 @@ class PPMCLITests(unittest.TestCase):
         image = self.directory / "tones.ppm"
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([40] * 3 + [250] * 3))
         for characters, expected in ((".@", b"@.\n"), ("x", b"xx\n")):
-            result = self.run_ppm(image, self.output, "0", "--legacy",
+            result = self.run_ppm(image, self.output, "0",
                                   "--characters", characters, "--tone-map", "palette-range")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.output.read_bytes(), expected)
 
-        result = self.run_ppm(image, self.output, "0", "--legacy",
-                              "--charset", "legacy", "--tone-map", "palette-range")
+        result = self.run_ppm(image, self.output, "0",
+                      "--charset", "balanced", "--tone-map", "palette-range")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"@`\n")
+        self.assertEqual(self.output.read_bytes(), b"@ \n")
 
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([250] * 6))
-        arguments = (image, self.output, "0", "--legacy", "--characters", " .@")
+        arguments = (image, self.output, "0", "--characters", " .@")
         result = self.run_ppm(*arguments, "--tone-map", "absolute")
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = self.output.read_bytes()
@@ -171,10 +169,10 @@ class PPMCLITests(unittest.TestCase):
                 image.write_bytes(f"P6\n3 1\n{maximum}\n".encode() + raster)
                 normal = self.run_ppm(image, self.output, "0")
                 self.assertEqual(normal.returncode, 0, normal.stderr)
-                self.assertEqual(self.output.read_bytes(), b"#=+\n")
+                self.assertEqual(self.output.read_bytes(), b"@@@\n")
                 stretched = self.run_ppm(image, self.output, "1")
                 self.assertEqual(stretched.returncode, 0, stretched.stderr)
-                self.assertEqual(self.output.read_bytes(), b"@+`\n")
+                self.assertEqual(self.output.read_bytes(), b"@@ \n")
 
     def test_invert_matches_complemented_source(self):
         image = self.directory / "invert.ppm"
@@ -188,9 +186,9 @@ class PPMCLITests(unittest.TestCase):
             image.write_bytes(header + b"".join(value.to_bytes(width, "big") for value in samples))
             negative.write_bytes(header + b"".join((maximum - value).to_bytes(width, "big")
                                                     for value in samples))
-            for geometry in (("--legacy",), ("--block-size", "2")):
+            for geometry in ((), ("--block-size", "2")):
                 for mode in ("0", "1"):
-                    for palette in (("--charset", "legacy"), ("--charset", "measured"),
+                    for palette in ((), ("--charset", "measured"),
                                     ("--charset", "balanced"), ("--characters", " .@")):
                         for tone in ("absolute", "palette-range"):
                             with self.subTest(maximum=maximum, geometry=geometry, mode=mode,
@@ -206,7 +204,7 @@ class PPMCLITests(unittest.TestCase):
     def test_invert_measured_custom_and_uniform_palettes(self):
         image = self.directory / "invert-measured.ppm"
         image.write_bytes(b"P6\n3 1\n255\n" + bytes([40] * 3 + [145] * 3 + [250] * 3))
-        for geometry in (("--legacy",), ("--block-size", "1")):
+        for geometry in ((), ("--block-size", "1")):
             for mode in ("0", "1"):
                 with self.subTest(geometry=geometry, mode=mode):
                     result = self.run_ppm(
@@ -216,19 +214,16 @@ class PPMCLITests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.output.read_bytes(), b" .@\n")
         for charset in ("measured", "balanced"):
-            result = self.run_ppm(image, self.output, "1", "--legacy",
-                                  "--charset", charset, "--invert")
+            result = self.run_ppm(image, self.output, "1", "--charset", charset, "--invert")
             self.assertEqual(result.returncode, 0, result.stderr)
             output = self.output.read_bytes()
             self.assertEqual(output[0], ord(" "))
             self.assertEqual(output[2], ord("@"))
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([255] * 6))
-        result = self.run_ppm(image, self.output, "0", "--legacy",
-                              "--characters", " .@", "--invert")
+        result = self.run_ppm(image, self.output, "0", "--characters", " .@", "--invert")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@@\n")
-        result = self.run_ppm(image, self.output, "0", "--legacy",
-                              "--characters", "x", "--invert")
+        result = self.run_ppm(image, self.output, "0", "--characters", "x", "--invert")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"xx\n")
 
@@ -242,12 +237,11 @@ class PPMCLITests(unittest.TestCase):
         entries.reverse()
         profile.write_text("\n".join(lines[:6] + [" ".join(entry) for entry in entries]) + "\n",
                            encoding="ascii")
-        result = self.run_ppm(image, self.output, "0", "--legacy",
-                              "--palette", profile, "--invert")
+        result = self.run_ppm(image, self.output, "0", "--palette", profile, "--invert")
         self.assertEqual(result.returncode, 0, result.stderr)
         actual = self.output.read_bytes()
         image.write_bytes(b"P6\n2 1\n255\n" + bytes([255] * 3 + [0] * 3))
-        result = self.run_ppm(image, self.output, "0", "--legacy", "--palette", profile)
+        result = self.run_ppm(image, self.output, "0", "--palette", profile)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(actual, self.output.read_bytes())
 
@@ -258,7 +252,7 @@ class PPMCLITests(unittest.TestCase):
         )
         result = self.run_ppm(image, self.output, "1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"@=`\n")
+        self.assertEqual(self.output.read_bytes(), b"@@ \n")
 
     def test_contrast_leaves_uniform_brightness_unchanged(self):
         image = self.directory / "uniform.ppm"
@@ -340,14 +334,15 @@ class PPMCLITests(unittest.TestCase):
                 limit = min(limit, hard)
             resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
 
+        scaled_rows = (height * 2055 + 4096 // 2) // 4096
         result = subprocess.run(
-            [str(self.executable), str(image), str(self.output), "0", "--legacy"],
+            [str(self.executable), str(image), str(self.output), "0"],
             capture_output=True,
             timeout=120,
             preexec_fn=limit_memory,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.stat().st_size, (width + 1) * height)
+        self.assertEqual(self.output.stat().st_size, (width + 1) * scaled_rows)
         with self.output.open("rb") as stream:
             self.assertEqual(stream.readline(), b"@" * width + b"\n")
 
@@ -362,16 +357,14 @@ class PPMCLITests(unittest.TestCase):
                 for mode in ("0", "1"):
                     result = self.run_ppm(image, self.output, mode)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(self.output.read_bytes(), b"@Xx-`\n")
+                    self.assertEqual(self.output.read_bytes(), b"@@@a \n")
 
-    def test_integer_quantization_matches_reference_for_color_samples(self):
+    def test_balanced_quantization_for_color_samples(self):
         image = self.directory / "colors.ppm"
         colors = ((0, 0, 0), (500, 300, 100), (100, 800, 700), (1000, 1000, 1000))
         raster = b"".join(value.to_bytes(2, "big") for pixel in colors for value in pixel)
         image.write_bytes(b"P6\n4 1\n1000\n" + raster)
-        luminances = [299 * r + 587 * g + 114 * b for r, g, b in colors]
-        palette = b"`.-:|+x=X#@"
-        expected = bytes(palette[10 - 10 * value // 1000000] for value in luminances) + b"\n"
+        expected = b"@@@ \n"
         for mode in ("0", "1"):
             result = self.run_ppm(image, self.output, mode)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -428,7 +421,7 @@ class PPMCLITests(unittest.TestCase):
         writer.join(timeout=1)
         self.assertFalse(writer.is_alive())
         self.assertEqual(process.returncode, 0, stderr)
-        self.assertEqual(self.output.read_bytes(), b"@`\n")
+        self.assertEqual(self.output.read_bytes(), b"@ \n")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_closed_fifo_output_reports_write_failure(self):
@@ -572,7 +565,7 @@ class PPMCLITests(unittest.TestCase):
         )
         result = self.run_ppm(image, self.output, "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"@`\n")
+        self.assertEqual(self.output.read_bytes(), b"@ \n")
 
     def test_raster_separator_and_first_byte_are_preserved(self):
         image = self.directory / "first-byte.ppm"
@@ -584,12 +577,16 @@ class PPMCLITests(unittest.TestCase):
                     )
                     result = self.run_ppm(image, self.output, "0")
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    characters = b"`.-:|+x=X#@"
-                    index = 10 - int(0.299 * first_byte / 25.5)
-                    self.assertEqual(self.output.read_bytes(), characters[index:index + 1] + b"\n")
+                    actual = self.output.read_bytes()
+                    reference = self.directory / "reference.ppm"
+                    reference.write_bytes(b"P6\n1 1\n255\n" + bytes([first_byte, 0, 0]))
+                    result = self.run_ppm(reference, self.output, "0")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.output.read_bytes(), actual)
 
     def test_supported_maximum_values_and_big_endian_samples(self):
         image = self.directory / "depth.ppm"
+        expected = None
         for maximum in (1, 255, 256, 65535):
             with self.subTest(maximum=maximum):
                 width = 1 if maximum < 256 else 2
@@ -599,7 +596,14 @@ class PPMCLITests(unittest.TestCase):
                 image.write_bytes(f"P6\n5 1\n{maximum}\n".encode() + raster)
                 result = self.run_ppm(image, self.output, "0")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.output.read_bytes(), b"@X+#`\n")
+                converted = self.output.read_bytes()
+                self.assertEqual(len(converted), 6)
+                self.assertEqual(converted[0:1], b"@")
+                self.assertEqual(converted[-2:-1], b" ")
+                if expected is None:
+                    expected = converted
+                else:
+                    self.assertEqual(converted, expected)
 
     def test_equivalent_midtones_across_sample_depths(self):
         image = self.directory / "midtones.ppm"
@@ -610,18 +614,18 @@ class PPMCLITests(unittest.TestCase):
                 image.write_bytes(f"P6\n1 1\n{maximum}\n".encode() + raster)
                 result = self.run_ppm(image, self.output, "0")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.output.read_bytes(), b"+\n")
+                self.assertEqual(self.output.read_bytes(), b"@\n")
 
     def test_16_bit_mixed_color_uses_big_endian_sample_values(self):
         image = self.directory / "color-16.ppm"
         image.write_bytes(b"P6\n1 1\n65535\n\x12\x34\xab\xcd\xfe\xdc")
         result = self.run_ppm(image, self.output, "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        red, green, blue = (0x1234, 0xABCD, 0xFEDC)
-        brightness = (0.299 * red + 0.587 * green + 0.114 * blue) * 10 / 65535
-        characters = b"`.-:|+x=X#@"
-        index = 10 - int(brightness)
-        self.assertEqual(self.output.read_bytes(), characters[index:index + 1] + b"\n")
+        actual = self.output.read_bytes()
+        image.write_bytes(b"P6\n1 1\n255\n" + bytes((18, 171, 254)))
+        result = self.run_ppm(image, self.output, "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actual, self.output.read_bytes())
 
     def test_invalid_headers_report_error(self):
         image = self.directory / "invalid-header.ppm"

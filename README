@@ -11,17 +11,16 @@ on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Run:
-./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy] [--charset legacy|measured|balanced | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert]
+./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert]
 
-By default, each pixel starts as one 1x1 block. --block-size N averages NxN
-blocks first, reducing the number of columns to ceil(width/N); partial blocks
-at the right and bottom are retained. The averaged block rows are then area
-averaged vertically to approximately half as many rows to compensate for the
-reference font's character width and 1.2-em line spacing. Small or uneven
-images have unavoidable rounding differences. Averaging uses luminance before
-choosing a character. --legacy restores the previous one-character-per-pixel
-output exactly, without aspect correction; it cannot be combined with
---block-size. Scripts relying on previous output should add --legacy.
+Aspect-corrected vertical row reduction is always applied. By default, each
+pixel starts as one 1x1 block. `--block-size N` averages NxN blocks first,
+reducing the number of columns to ceil(width/N); partial blocks at the right
+and bottom are retained. The averaged block rows are area averaged vertically
+to compensate for the reference font's character width and 1.2-em line
+spacing. Small or uneven images have unavoidable rounding differences.
+Averaging uses luminance before choosing a character. One-character-per-source-
+pixel output without aspect correction is not supported.
 
 The mode argument must be exactly 0 or 1. Mode 0 uses the input brightness.
 Mode 1 linearly stretches the input image's minimum and maximum luminance to the
@@ -29,13 +28,12 @@ full range; a uniform-luminance image is unchanged. Both modes map darker
 pixels to denser characters. Mode 1 previously inverted the mapping instead.
 Both modes use exact integer brightness quantization; a small number of
 mode-0 characters may differ from earlier versions at brightness boundaries.
-The standalone converter defaults to `--tone-map absolute`, preserving its
-original mapping. `--tone-map palette-range` instead maps the input image's
+The standalone converter defaults to `--tone-map absolute`, retaining absolute
+brightness mapping. `--tone-map palette-range` instead maps the input image's
 minimum and maximum luminance to the selected palette's darkest and lightest
 measured glyphs. It includes contrast stretching, so the 0/1 mode makes no
 difference for nonuniform images. Uniform images use absolute matching.
-With `--charset legacy`, palette-range uses the legacy characters but selects
-them by measured glyph darkness rather than the legacy fixed thresholds.
+Palette-range uses measured glyph darkness for the selected character set.
 
 `--invert` converts a negative of the input image: each decoded RGB channel is
 subtracted from its maximum, after transparency is composited over white.
@@ -46,16 +44,15 @@ of the source, not a negative of the rendered PDF: glyph coverage and white gaps
 limit dark tones, and the page and margins remain white. A single-character
 palette still uses that character, though color-aware ink may change.
 Previously `--invert` reversed selected glyphs after matching, so existing
-commands using it can produce different output. The legacy palette's lightest
-character is a backtick, not a space.
+commands using it can produce different output.
 
 Character palettes:
 
-The default palette is the original 11-character set. `--charset legacy`
-selects it explicitly. `--charset measured` selects all 95 printable ASCII
-characters, weighted by measured darkness; `--charset balanced` selects an
-11-character set sampled at approximately even darkness intervals. The
-converter maps each input brightness to the nearest measured glyph density.
+The default palette is `balanced`, an 11-character set sampled at approximately
+even darkness intervals from the 95 measured printable ASCII glyphs.
+`--charset balanced` selects it explicitly. `--charset measured` selects all
+95 characters. The converter maps each input brightness to the nearest measured
+glyph density.
 `--characters CHARS` selects a custom subset of the measured characters. Quote
 the argument when it contains spaces, for example:
 
@@ -63,18 +60,20 @@ the argument when it contains spaces, for example:
 ./ppm-ascii photo.jpg balanced.txt 1 --charset balanced
 ./ppm-ascii photo.jpg custom.txt 1 --characters " .@"
 
-`--palette FILE` loads a measured font profile, selects the full measured set
-unless another charset is specified, and adjusts aspect correction using that
-font's cell advance. Create a profile for another monospaced TrueType font with:
+`--palette FILE` loads a measured font profile, uses its balanced set by
+default, and adjusts aspect correction using that font's cell advance. Use
+`--charset measured` to select all measured glyphs. Create a profile for another
+monospaced TrueType font with:
 
 python3 measure_palette.py --font /path/to/Mono.ttf --profile mono.palette --report mono-palette.txt
 ./ppm-ascii photo.jpg mono.txt 1 --palette mono.palette --charset balanced
 
 The custom set must contain one or more unique printable ASCII characters.
 Its order does not affect the mapping; glyphs are ordered by measured
-darkness. The existing set remains the default, so old commands keep their
-character mapping. The complete sorted measurements and the balanced set are
-in character_palette.txt. The default catalog was measured in 12 pt DejaVu Sans Mono
+darkness. The balanced set is the default; commands that relied on the former
+default palette may produce different glyphs. The complete sorted measurements
+and the balanced set are in character_palette.txt. The default catalog was
+measured in 12 pt DejaVu Sans Mono
 cells with 1.2-em line spacing, black on white, rasterized at 300 DPI; each
 cell's average brightness includes its blank area and antialiasing. The font
 bounding box is centered vertically in the cell; each glyph is rendered in a
@@ -108,18 +107,17 @@ python3 measure_palette.py --font /path/to/Mono.ttf --font-size 10 --dpi 300 \
 The checked-in original catalog remains measured at 12 pt, 300 DPI, and 1.2-em
 spacing. The standalone generator's default leading is derived from the
 selected font.
-Compare the old and balanced palettes with the same input and settings:
+Compare the reduced and full palettes with the same input and settings:
 
-./ppm-ascii Ski.ppm legacy.txt 1 --charset legacy
 ./ppm-ascii Ski.ppm balanced.txt 1 --charset balanced
-python3 ascii_pdf.py legacy.txt legacy.pdf
+./ppm-ascii Ski.ppm measured.txt 1 --charset measured
+python3 ascii_pdf.py measured.txt measured.pdf
 python3 ascii_pdf.py balanced.txt balanced.pdf
 
 Example:
 ./ppm-ascii Ski.ppm art.txt 1
 ./ppm-ascii photo.jpg art.txt 0
 ./ppm-ascii photo.jpg art.txt 1 --block-size 2
-./ppm-ascii Ski.ppm original.txt 1 --legacy
 
 Printable PDF:
 
