@@ -2,6 +2,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
+#include <inttypes.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -454,7 +456,7 @@ static bool sameFile(const struct stat *a, const struct stat *b)
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
-static bool writePixels(FILE *fp, const char *filename, const Image *img, bool contrast)
+static bool writeLegacyPixels(FILE *fp, const char *filename, const Image *img, bool contrast)
 {
     uint32_t low = 0;
     uint32_t high = (uint32_t)img->maxValue * 1000u;
@@ -483,7 +485,110 @@ static bool writePixels(FILE *fp, const char *filename, const Image *img, bool c
     return true;
 }
 
-static bool writeImage(const char *filename, Image *img, bool contrast)
+static bool readBlockRow(Image *img, size_t block, size_t columns,
+                         size_t blockRow, long double *row)
+{
+    memset(row, 0, columns * sizeof(*row));
+    size_t first = blockRow * block;
+    size_t rows = img->height - first < block ? img->height - first : block;
+    for (size_t y = 0; y < rows; ++y) {
+        for (size_t x = 0; x < img->width; ++x) {
+            uint32_t luminance;
+            if (fread(&luminance, sizeof(luminance), 1, img->luminance) != 1) {
+                fprintf(stderr, "Error reading temporary image data\n");
+                return false;
+            }
+            row[x / block] += luminance;
+        }
+    }
+    for (size_t x = 0; x < columns; ++x) {
+        size_t firstColumn = x * block;
+        size_t width = img->width - firstColumn < block ? img->width - firstColumn : block;
+        row[x] /= (long double)rows * width;
+    }
+    return true;
+}
+
+static bool writeScaledPixels(FILE *fp, const char *filename, Image *img,
+                              bool contrast, size_t block)
+{
+    size_t columns = 1 + (img->width - 1) / block;
+    size_t blockRows = 1 + (img->height - 1) / block;
+    /* DejaVu Sans Mono advance 1233/2048 em, with 1.2 em leading. */
+    size_t rows = (size_t)((long double)blockRows * 2055 / 4096 + 0.5L);
+    if (!rows)
+        rows = 1;
+    if (columns > SIZE_MAX / sizeof(long double)) {
+        fprintf(stderr, "Image row is too large\n");
+        return false;
+    }
+    long double *source = calloc(columns, sizeof(*source));
+    long double *result = calloc(columns, sizeof(*result));
+    if (!source || !result) {
+        fprintf(stderr, "Unable to allocate image row\n");
+        free(source);
+        free(result);
+        return false;
+    }
+
+    uint32_t low = 0, high = (uint32_t)img->maxValue * 1000u;
+    if (contrast && img->minLuminance != img->maxLuminance) {
+        low = img->minLuminance;
+        high = img->maxLuminance;
+    }
+    size_t nextRow = 0;
+    bool success = false;
+    for (size_t y = 0; y < rows; ++y) {
+        long double start = (long double)y * blockRows / rows;
+        long double end = (long double)(y + 1) * blockRows / rows;
+        memset(result, 0, columns * sizeof(*result));
+        size_t first = (size_t)start;
+        size_t last = (size_t)end;
+        if (last >= blockRows)
+            last = blockRows - 1;
+        for (size_t r = first; r <= last; ++r) {
+            long double left = start > r ? start : (long double)r;
+            long double right = end < (long double)(r + 1) ? end : (long double)(r + 1);
+            if (right <= left)
+                continue;
+            if (r >= nextRow) {
+                if (!readBlockRow(img, block, columns, r, source))
+                    goto done;
+                nextRow = r + 1;
+            }
+            for (size_t x = 0; x < columns; ++x)
+                result[x] += source[x] * (right - left);
+        }
+        for (size_t x = 0; x < columns; ++x) {
+            long double value = result[x] / (end - start);
+            if (value < low)
+                value = low;
+            if (value > high)
+                value = high;
+            long double scaled = 10 * (value - low) / (high - low);
+            scaled += 64 * LDBL_EPSILON * (1 + scaled);
+            if (scaled > 10)
+                scaled = 10;
+            size_t index = 10u - (size_t)scaled;
+            if (fputc(characters[index], fp) == EOF) {
+                fprintf(stderr, "Error writing output file '%s'\n", filename);
+                goto done;
+            }
+        }
+        if (fputc('\n', fp) == EOF) {
+            fprintf(stderr, "Error writing output file '%s'\n", filename);
+            goto done;
+        }
+    }
+    success = true;
+done:
+    free(source);
+    free(result);
+    return success;
+}
+
+static bool writeImage(const char *filename, Image *img, bool contrast,
+                       bool legacy, size_t block)
 {
     struct stat outputStat;
     bool exists = lstat(filename, &outputStat) == 0;
@@ -569,7 +674,8 @@ static bool writeImage(const char *filename, Image *img, bool contrast)
         }
     }
 
-    success = writePixels(fp, filename, img, contrast);
+    success = legacy ? writeLegacyPixels(fp, filename, img, contrast) :
+                       writeScaledPixels(fp, filename, img, contrast, block);
     if (fclose(img->luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;
@@ -603,19 +709,45 @@ cleanup:
 
 int main(int argc, char *argv[])
 {
-    if (argc != 4) {
-        fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1>\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s <input_image_file> <output_txt_file> <0/1> [--block-size N | --legacy]\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0) {
         fprintf(stderr, "Error: contrast_flag must be 0 or 1\n");
         return 1;
     }
+    size_t block = 1;
+    bool legacy = false, blockSpecified = false;
+    for (int i = 4; i < argc; ++i) {
+        if (strcmp(argv[i], "--legacy") == 0 && !legacy) {
+            legacy = true;
+        } else if (strcmp(argv[i], "--block-size") == 0 && !blockSpecified && i + 1 < argc) {
+            const char *text = argv[++i];
+            char *end;
+            errno = 0;
+            uintmax_t value = strtoumax(text, &end, 10);
+            if (!isdigit((unsigned char)text[0]) || *end || errno == ERANGE ||
+                value == 0 || value > SIZE_MAX) {
+                fprintf(stderr, "Invalid block size '%s'\n", text);
+                return 1;
+            }
+            block = (size_t)value;
+            blockSpecified = true;
+        } else {
+            fprintf(stderr, "Invalid option '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    if (legacy && blockSpecified) {
+        fprintf(stderr, "--legacy and --block-size cannot be combined\n");
+        return 1;
+    }
 
     Image img = {0};
     bool success = readImage(argv[1], &img);
     if (success)
-        success = writeImage(argv[2], &img, argv[3][0] == '1');
+        success = writeImage(argv[2], &img, argv[3][0] == '1', legacy, block);
     if (img.luminance && fclose(img.luminance) != 0) {
         fprintf(stderr, "Error closing temporary image data\n");
         success = false;

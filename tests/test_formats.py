@@ -61,7 +61,8 @@ class FormatTests(unittest.TestCase):
         self.output = self.directory / "output.txt"
 
     def convert(self, mode="0", source=None, **kwargs):
-        return subprocess.run([str(self.exe), str(source or self.image), str(self.output), mode],
+        return subprocess.run([str(self.exe), str(source or self.image), str(self.output), mode,
+                               "--legacy"],
                               capture_output=True, timeout=60, **kwargs)
 
     def make_jpeg(self, kind="gray", width=32, height=8, progressive=False):
