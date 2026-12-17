@@ -18,7 +18,7 @@
         <h2>Make something from pixels.</h2>
         <p>Prepare your images for ASCII art. Your images and settings stay on this computer.</p>
       </div>
-      <span class="badge">Phase 2 · Image intake</span>
+      <span class="badge">Settings preview</span>
     </section>
 
     <section id="drop-zone" class="drop-zone" aria-labelledby="drop-title">
@@ -48,20 +48,109 @@
           <p class="muted">Preview orientation depends on browser support; dimensions below control conversion.</p>
           <h3 id="selected-name"></h3>
           <p id="dimensions" class="muted"></p>
-          <label class="check"><input id="auto-orient" type="checkbox">
-            <span><strong>Auto-orient image</strong><small>Apply the image's orientation metadata before conversion.</small></span>
-          </label>
-          <fieldset>
-            <legend>Page orientation</legend>
-            <p class="muted">Automatic follows the effective image orientation; square images use portrait.</p>
-            <div class="radio-row">
-              <label><input type="radio" name="orientation" value="auto"> Automatic</label>
-              <label><input type="radio" name="orientation" value="portrait"> Portrait</label>
-              <label><input type="radio" name="orientation" value="landscape"> Landscape</label>
-            </div>
-          </fieldset>
-          <p>Page: <strong id="effective-orientation"></strong></p>
-          <p class="notice">Settings and PDF generation are coming in later phases.</p>
+          <form id="settings-form" novalidate>
+            <p class="muted">Changes apply to this variant only. Orientation saves automatically; save other changes before selecting another image.</p>
+            <fieldset>
+              <legend>Appearance</legend>
+              <label class="check"><input id="color-aware" type="checkbox"><span><strong>Color-aware</strong><small>Use colored ink to approximate the source colors.</small></span></label>
+              <label class="check"><input id="invert" type="checkbox"><span><strong>Invert</strong><small>Convert a negative of the source image.</small></span></label>
+              <label class="check"><input id="auto-orient" type="checkbox"><span><strong>Auto-orient image</strong><small>Apply the image's orientation metadata.</small></span></label>
+              <label class="check"><input id="color-managed" type="checkbox"><span><strong>Color-managed</strong><small>Convert supported embedded color profiles to sRGB.</small></span></label>
+              <label class="field" for="tone-map">Tone map
+                <select id="tone-map"><option value="palette-range">Palette range</option><option value="absolute">Absolute</option></select>
+              </label>
+              <p id="tone-help" class="muted"></p>
+              <label class="field" for="contrast">Contrast
+                <select id="contrast"><option value="0">0 · No extra stretch</option><option id="contrast-stretch" value="1">1 · Stretch brightness</option></select>
+              </label>
+              <p id="contrast-help" class="muted">Contrast 1 stretches brightness; palette-range already stretches monochrome images.</p>
+            </fieldset>
+            <fieldset>
+              <legend>Detail</legend>
+              <p class="muted">Choose one method for balancing detail and readable character size.</p>
+              <label class="field" for="detail-mode">Detail method
+                <select id="detail-mode"><option value="automatic">Automatic · retain maximum detail</option><option value="block">Block size</option><option value="font">Target font size</option></select>
+              </label>
+              <label id="block-field" class="field" for="block-size" hidden>Block size in pixels
+                <input id="block-size" type="number" min="1" step="1" inputmode="numeric">
+                <small>Average this many source pixels per side before conversion.</small>
+              </label>
+              <label id="font-size-field" class="field" for="font-size" hidden>Target font size in points
+                <input id="font-size" type="number" min="0" max="1000" step="any">
+                <small>Automatically reduce detail until characters fit at this size.</small>
+              </label>
+            </fieldset>
+            <fieldset>
+              <legend>Characters</legend>
+              <label class="field" for="charset">Character set
+                <select id="charset"><option value="balanced">Balanced</option><option value="measured">All measured</option><option value="custom">Custom</option></select>
+                <small>Balanced uses an evenly spaced subset; all measured uses all printable ASCII.</small>
+              </label>
+              <label id="characters-field" class="field" for="characters" hidden>Custom characters
+                <input id="characters" type="text" maxlength="95" autocomplete="off">
+                <small>One or more unique printable ASCII characters; spaces count.</small>
+              </label>
+            </fieldset>
+            <fieldset>
+              <legend>Page</legend>
+              <label class="field" for="font-path">Monospaced TrueType font
+                <select id="font-path"></select>
+                <small>Only fonts with equal-width printable ASCII characters are listed.</small>
+              </label>
+              <label class="field" for="font-file">Choose another .ttf font
+                <input id="font-file" type="file" accept=".ttf,font/ttf">
+                <small>The selected font is validated and copied into this session (maximum 10 MiB).</small>
+              </label>
+              <label class="field" for="page-size">Page size
+                <select id="page-size"><option value="Letter">Letter</option><option value="A4">A4</option><option value="custom">Custom</option></select>
+              </label>
+              <div id="custom-page" class="field-grid" hidden>
+                <label class="field" for="page-width">Custom width (inches)<input id="page-width" type="number" min="0" max="200" step="any"></label>
+                <label class="field" for="page-height">Custom height (inches)<input id="page-height" type="number" min="0" max="200" step="any"></label>
+              </div>
+              <fieldset>
+                <legend>Page orientation</legend>
+                <p class="muted">Automatic follows the effective image orientation; square images use portrait.</p>
+                <div class="radio-row">
+                  <label><input type="radio" name="orientation" value="auto"> Automatic</label>
+                  <label><input type="radio" name="orientation" value="portrait"> Portrait</label>
+                  <label><input type="radio" name="orientation" value="landscape"> Landscape</label>
+                </div>
+              </fieldset>
+              <label class="field" for="margin">Margins (inches)
+                <input id="margin" type="number" min="0" step="any">
+                <small>Leave blank space around all four sides.</small>
+              </label>
+              <label class="field" for="leading-em">Line spacing (em, optional)
+                <input id="leading-em" type="number" min="0" max="10" step="any" placeholder="Use font metrics">
+                <small>Leave blank to use the font's vertical metrics.</small>
+              </label>
+              <div class="layout-preview">
+                <svg id="page-illustration" viewBox="0 0 220 220" role="img" aria-labelledby="layout-caption">
+                  <rect id="page-outline" class="page-outline"></rect>
+                  <rect id="page-content" class="page-content"></rect>
+                </svg>
+                <p id="layout-caption" class="muted">Page layout illustration, not rendered artwork. <span id="effective-orientation"></span></p>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>Advanced</legend>
+              <label class="field" for="dpi">Measurement DPI
+                <input id="dpi" type="number" min="1" max="1200" step="1">
+                <small>Resolution used to measure character darkness.</small>
+              </label>
+              <label class="check"><input id="palette-cache" type="checkbox"><span><strong>Use palette cache</strong><small>Reuse measured font palettes within this session.</small></span></label>
+              <label class="field" for="converter">Converter path
+                <input id="converter" type="text" autocomplete="off">
+                <small>Path to the executable ppm-ascii converter.</small>
+              </label>
+              <label class="check"><input id="verbose" type="checkbox"><span><strong>Diagnostic output</strong><small>Report cache and conversion details when generation is available.</small></span></label>
+            </fieldset>
+            <p id="settings-error" class="form-error" role="alert" tabindex="-1" hidden></p>
+            <p id="settings-status" role="status" aria-live="polite"></p>
+            <button type="submit" id="save-settings">Save settings</button>
+          </form>
+          <p class="notice">PDF generation is coming in a later phase.</p>
         </div>
       </section>
     </div>

@@ -18,8 +18,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 import webbrowser
+from functools import lru_cache
 
-from ascii_pdf import image_dimensions
+from ascii_conversion import ConversionRequest
+from ascii_pdf import DEFAULT_FONT, MEASUREMENT_DPI, image_dimensions, load_pdf_backend, parse_margin, parse_page
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -27,6 +29,141 @@ MAX_UPLOAD = 50 * 1024 * 1024
 MAX_PIXELS = 50_000_000
 SESSION_NAME = re.compile(r"session-[0-9a-f]{32}\Z")
 IMAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
+MAX_FONT = 10 * 1024 * 1024
+FONT_LOCK = threading.Lock()
+
+
+def validate_font(path):
+    try:
+        from measure_palette import font_leading
+    except ImportError as exc:
+        raise ValueError("Install the Python dependencies in requirements.txt to validate fonts.") from exc
+    with FONT_LOCK:
+        load_pdf_backend(path)
+        font_leading(path)
+
+
+@lru_cache(maxsize=1)
+def local_fonts():
+    try:
+        import measure_palette
+    except ImportError as exc:
+        raise ValueError("Install the Python dependencies in requirements.txt to validate fonts.") from exc
+    candidates = [Path(DEFAULT_FONT)]
+    if sys.platform == "darwin":
+        for root in (Path("/System/Library/Fonts"), Path("/Library/Fonts"),
+                     Path.home() / "Library/Fonts"):
+            if root.is_dir():
+                candidates.extend(sorted(root.rglob("*.ttf")))
+                candidates.extend(sorted(root.rglob("*.TTF")))
+    elif shutil.which("fc-list"):
+        result = subprocess.run(["fc-list", "--format=%{file}\\n"], capture_output=True,
+                                text=True, timeout=30)
+        if result.returncode:
+            raise ValueError(f"Unable to list local fonts: {result.stderr.strip()}")
+        candidates.extend(Path(name) for name in sorted(result.stdout.splitlines())
+                          if name.lower().endswith(".ttf"))
+    else:
+        for root in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts"),
+                     Path.home() / ".local/share/fonts", Path.home() / ".fonts"):
+            if root.is_dir():
+                candidates.extend(sorted(root.rglob("*.ttf")))
+    fonts = []
+    seen = set()
+    for candidate in candidates:
+        path = str(candidate.resolve())
+        if path in seen or not Path(path).is_file():
+            continue
+        seen.add(path)
+        try:
+            validate_font(Path(path))
+        except ValueError:
+            continue
+        fonts.append({"path": path, "name": Path(path).name})
+    return tuple(fonts)
+
+
+def default_settings(converter, fonts):
+    return {
+        "color_aware": False, "invert": False, "auto_orient": True,
+        "color_managed": False, "tone_map": "palette-range", "contrast": "0",
+        "detail_mode": "automatic", "block_size": None, "font_size": None,
+        "charset": "balanced", "characters": "",
+        "font_path": fonts[0]["path"] if fonts else "",
+        "page_size": "Letter", "page_width": None, "page_height": None,
+        "orientation_mode": "auto", "margin": 0.5, "leading_em": None,
+        "dpi": MEASUREMENT_DPI, "palette_cache": True,
+        "converter": str(converter), "verbose": False,
+    }
+
+
+def validate_settings(settings, fonts):
+    if not isinstance(settings, dict) or set(settings) != set(default_settings("", [])):
+        raise ValueError("Invalid settings fields.")
+    for key in ("color_aware", "invert", "auto_orient", "color_managed", "palette_cache", "verbose"):
+        if type(settings[key]) is not bool:
+            raise ValueError(f"{key} must be a checkbox value.")
+    for key, choices in (
+        ("tone_map", ("palette-range", "absolute")), ("contrast", ("0", "1")),
+        ("detail_mode", ("automatic", "block", "font")), ("charset", ("balanced", "measured", "custom")),
+        ("page_size", ("Letter", "A4", "custom")), ("orientation_mode", ("auto", "portrait", "landscape")),
+    ):
+        if settings[key] not in choices:
+            raise ValueError(f"Invalid {key}.")
+    if settings["color_aware"] and settings["contrast"] == "1":
+        raise ValueError("Color-aware output cannot use contrast stretching (contrast 1).")
+    block, size = settings["block_size"], settings["font_size"]
+    if settings["detail_mode"] == "block":
+        if type(block) is not int or not 1 <= block <= 2**53 - 1 or size is not None:
+            raise ValueError("Block size must be a positive integer, with no target font size.")
+    elif settings["detail_mode"] == "font":
+        if (block is not None or type(size) not in (int, float)
+                or not 0 < size <= 1000):
+            raise ValueError("Target font size must be greater than 0 and at most 1000 pt, with no block size.")
+    elif block is not None or size is not None:
+        raise ValueError("Automatic detail cannot include a block size or target font size.")
+    characters = settings["characters"]
+    if not isinstance(characters, str):
+        raise ValueError("Custom characters must be text.")
+    ConversionRequest(converter=Path("."), input_path=Path("."), text_output=Path("."),
+                      charset=None if settings["charset"] == "custom" else settings["charset"],
+                      characters=characters if settings["charset"] == "custom" else None).command()
+    if settings["charset"] != "custom" and characters:
+        raise ValueError("Custom characters can only be used with the custom character choice.")
+    if not isinstance(settings["font_path"], str) or settings["font_path"] not in {font["path"] for font in fonts}:
+        raise ValueError("Choose a compatible local font or upload a TrueType font.")
+    validate_font(Path(settings["font_path"]))
+    page_size = settings["page_size"]
+    width, height = settings["page_width"], settings["page_height"]
+    if page_size == "custom":
+        if any(type(n) not in (int, float) or not 0 < n <= 200 for n in (width, height)):
+            raise ValueError("Custom page dimensions must be greater than 0 and at most 200 inches.")
+        try:
+            page = parse_page(f"{width}x{height}")
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(str(exc)) from exc
+    else:
+        if width is not None or height is not None:
+            raise ValueError("Custom dimensions require the custom page size.")
+        page = parse_page(page_size)
+    margin = settings["margin"]
+    if type(margin) not in (int, float):
+        raise ValueError("Margin must be a number.")
+    try:
+        margin = parse_margin(str(margin))
+    except argparse.ArgumentTypeError as exc:
+        raise ValueError(str(exc)) from exc
+    if margin * 2 >= min(page):
+        raise ValueError("Margins must leave usable space on the page.")
+    leading = settings["leading_em"]
+    if leading is not None and (type(leading) not in (int, float) or not 0 < leading <= 10):
+        raise ValueError("Line spacing must be greater than 0 and at most 10 em.")
+    dpi = settings["dpi"]
+    if type(dpi) is not int or not 1 <= dpi <= 1200:
+        raise ValueError("Measurement DPI must be an integer between 1 and 1200.")
+    converter = settings["converter"]
+    if not isinstance(converter, str) or not converter or not Path(converter).is_file() or not os.access(converter, os.X_OK):
+        raise ValueError("Converter path must be an executable regular file.")
 
 
 def open_lock(path, create=False):
@@ -121,6 +258,7 @@ class ImageSession:
         self.converter = Path(converter)
         self.images = {}
         self.lock = threading.Lock()
+        self.fonts = list(local_fonts())
 
     def add(self, source, name):
         image_id = secrets.token_hex(16)
@@ -155,6 +293,7 @@ class ImageSession:
                 "orientation_mode": "auto",
                 "page_orientation": page_orientation(oriented),
                 "status": "not generated",
+                "settings": default_settings(self.converter, self.fonts),
             }
             image = {
                 "id": image_id, "name": name, "media_type": kind,
@@ -180,12 +319,50 @@ class ImageSession:
             variant = image["variant"]
             variant["auto_orient"] = auto_orient
             variant["orientation_mode"] = orientation_mode
+            variant["settings"]["auto_orient"] = auto_orient
+            variant["settings"]["orientation_mode"] = orientation_mode
             dimensions = image["oriented_dimensions" if auto_orient else "stored_dimensions"]
             image["effective_dimensions"] = dimensions
             variant["page_orientation"] = (
                 page_orientation(dimensions) if orientation_mode == "auto" else orientation_mode
             )
             return json.loads(json.dumps(image))
+
+    def update_settings(self, image_id, settings):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            validate_settings(settings, self.fonts)
+            variant = image["variant"]
+            variant["settings"] = settings.copy()
+            variant["auto_orient"] = settings["auto_orient"]
+            variant["orientation_mode"] = settings["orientation_mode"]
+            dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+            image["effective_dimensions"] = dimensions
+            variant["page_orientation"] = (
+                page_orientation(dimensions) if settings["orientation_mode"] == "auto"
+                else settings["orientation_mode"]
+            )
+            return json.loads(json.dumps(image))
+
+    def add_font(self, source, name):
+        path = self.directory / (secrets.token_hex(16) + ".ttf")
+        try:
+            with path.open("xb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+            validate_font(path)
+            font = {"path": str(path), "name": name + " (uploaded)"}
+            with self.lock:
+                self.fonts.append(font)
+            return font
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+    def list_fonts(self):
+        with self.lock:
+            return list(self.fonts)
 
     def get(self, image_id):
         with self.lock:
@@ -264,6 +441,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json_response(200, self.server.session.list_images())
             return
+        if self.path == "/api/fonts":
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            self.json_response(200, self.server.session.list_fonts())
+            return
         match = re.fullmatch(r"/api/images/([0-9a-f]{32})/source", self.path)
         if match:
             if not self.authorized():
@@ -296,16 +479,18 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.json_response(400, {"error": "A valid content length is required."})
             return
-        limit = MAX_UPLOAD if self.path == "/api/images" else 4096
+        limit = MAX_UPLOAD if self.path == "/api/images" else MAX_FONT if self.path == "/api/fonts" else 16384
         if length > limit:
             self.close_connection = True
-            self.json_response(413, {"error": f"File exceeds the {MAX_UPLOAD // (1024 * 1024)} MiB limit."})
+            self.json_response(413, {"error": f"Request exceeds the {limit} byte limit."})
             return
         try:
-            if self.path == "/api/images":
+            if self.path in ("/api/images", "/api/fonts"):
                 name = unquote(self.headers.get("X-File-Name", ""), errors="strict")
                 if not name or len(name) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in name):
                     raise ValueError("Invalid filename.")
+                if self.path == "/api/fonts" and not name.lower().endswith(".ttf"):
+                    raise ValueError("Choose a TrueType .ttf font.")
                 with tempfile.TemporaryFile(dir=self.server.session.directory) as upload:
                     remaining = length
                     while remaining:
@@ -315,8 +500,9 @@ class Handler(BaseHTTPRequestHandler):
                         upload.write(chunk)
                         remaining -= len(chunk)
                     upload.seek(0)
-                    image = self.server.session.add(upload, name)
-                self.json_response(201, image)
+                    result = (self.server.session.add(upload, name) if self.path == "/api/images"
+                              else self.server.session.add_font(upload, name))
+                self.json_response(201, result)
                 return
             body = self.rfile.read(length)
             if len(body) != length:
@@ -327,6 +513,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data, dict) or set(data) != {"auto_orient", "orientation_mode"}:
                     raise ValueError("Invalid orientation settings.")
                 self.json_response(200, self.server.session.update(match.group(1), **data))
+                return
+            match = re.fullmatch(r"/api/images/([0-9a-f]{32})/settings", self.path)
+            if match:
+                self.json_response(200, self.server.session.update_settings(match.group(1), json.loads(body)))
                 return
             if self.path == "/api/shutdown":
                 self.json_response(200, {"message": "Closing session."})

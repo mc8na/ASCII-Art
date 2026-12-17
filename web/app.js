@@ -10,7 +10,10 @@ if (token) {
 }
 const images = [];
 const thumbnails = new Map();
+let fonts = [];
 let selected = null;
+let dirty = false;
+let saving = false;
 
 function message(text, info = false) {
   const entry = document.createElement("p");
@@ -37,7 +40,7 @@ async function loadThumbnail(image) {
   thumbnails.set(image.id, URL.createObjectURL(await response.blob()));
 }
 
-function render() {
+function renderImages() {
   $("image-count").textContent = images.length;
   $("empty-list").hidden = images.length !== 0;
   const list = $("image-list");
@@ -47,6 +50,7 @@ function render() {
     const button = document.createElement("button");
     button.type = "button";
     button.dataset.imageId = image.id;
+    button.disabled = saving;
     button.className = `image-item${image.id === selected ? " selected" : ""}`;
     button.setAttribute("aria-pressed", String(image.id === selected));
     const source = thumbnails.get(image.id);
@@ -68,21 +72,30 @@ function render() {
     detail.textContent = "Original variant · Not generated";
     text.append(name, detail);
     button.append(thumb, text);
-    button.addEventListener("click", () => { selected = image.id; render(); });
+    button.addEventListener("click", () => {
+      if (saving) return;
+      if (selected === image.id) return;
+      if (dirty && !confirm("Discard unsaved settings for this variant?")) return;
+      dirty = false;
+      selected = image.id;
+      render();
+    });
     list.append(button);
   }
   if (focusedImage) {
     Array.from(list.children).find((button) => button.dataset.imageId === focusedImage)?.focus();
   }
+}
+
+function render() {
+  renderImages();
   const image = images.find((item) => item.id === selected);
   $("settings").hidden = !image;
   $("empty-settings").hidden = !!image;
   if (!image) return;
   $("selected-name").textContent = image.name;
   $("dimensions").textContent = `Effective image: ${image.effective_dimensions[0]} × ${image.effective_dimensions[1]} pixels`;
-  $("auto-orient").checked = image.variant.auto_orient;
-  document.querySelector(`input[name="orientation"][value="${image.variant.orientation_mode}"]`).checked = true;
-  $("effective-orientation").textContent = image.variant.page_orientation;
+  loadSettings(image.variant.settings);
   const src = thumbnails.get(image.id);
   $("preview").hidden = !src;
   $("preview-fallback").hidden = !!src;
@@ -108,13 +121,14 @@ async function addFiles(files) {
       });
       const image = await response.json();
       images.push(image);
-      selected = image.id;
+      if (!selected) selected = image.id;
       try {
         await loadThumbnail(image);
       } catch (error) {
         message(`${image.name}: thumbnail unavailable: ${error.message}`);
       }
-      render();
+      if (!dirty && !saving) render();
+      else renderImages();
       message(`Added ${image.name}.`, true);
     } catch (error) {
       message(`${file.name}: ${error.message}`);
@@ -122,10 +136,169 @@ async function addFiles(files) {
   }
 }
 
-async function updateOrientation() {
+const settingsFields = {
+  color_aware: "color-aware", invert: "invert", auto_orient: "auto-orient",
+  color_managed: "color-managed", tone_map: "tone-map", contrast: "contrast",
+  detail_mode: "detail-mode", block_size: "block-size", font_size: "font-size",
+  charset: "charset", characters: "characters", font_path: "font-path",
+  page_size: "page-size", page_width: "page-width", page_height: "page-height",
+  margin: "margin", leading_em: "leading-em", dpi: "dpi",
+  palette_cache: "palette-cache", converter: "converter", verbose: "verbose",
+};
+
+function populateFonts(value) {
+  const select = $("font-path");
+  select.replaceChildren();
+  if (!fonts.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No compatible fonts found — choose a .ttf file";
+    select.append(option);
+  }
+  for (const font of fonts) {
+    const option = document.createElement("option");
+    option.value = font.path;
+    option.textContent = `${font.name} — ${font.path}`;
+    select.append(option);
+  }
+  select.value = value || "";
+}
+
+function loadSettings(settings) {
+  populateFonts(settings.font_path);
+  for (const [key, id] of Object.entries(settingsFields)) {
+    const control = $(id);
+    if (control.type === "checkbox") control.checked = settings[key];
+    else control.value = settings[key] ?? "";
+  }
+  document.querySelector(`input[name="orientation"][value="${settings.orientation_mode}"]`).checked = true;
+  $("settings-error").hidden = true;
+  $("settings-status").textContent = dirty ? "Unsaved changes." : "Settings saved for this variant.";
+  updateSettingsDisplay();
+}
+
+function updateSettingsDisplay() {
+  const color = $("color-aware").checked;
+  const stretch = $("contrast").value === "1";
+  $("contrast-stretch").disabled = color;
+  $("color-aware").disabled = stretch;
+  $("contrast-help").textContent = color ?
+    "Contrast 1 is unavailable with color-aware output because it stretches brightness rather than matching source colors." :
+    stretch ? "Color-aware is unavailable while contrast 1 is selected. Choose contrast 0 to enable it." :
+      "Contrast 1 stretches brightness; palette-range already stretches monochrome images.";
+  const range = $("tone-map").value === "palette-range";
+  $("tone-help").textContent = color ?
+    (range ? "Palette range compresses RGB colors toward white to match available ink coverage; it does not stretch brightness." :
+      "Absolute matches source colors directly; dark or saturated colors may map to the same ink.") :
+    (range ? "Palette range maps image brightness across the selected characters; uniform images use absolute matching." :
+      "Absolute matches brightness directly; contrast 1 can stretch it first.");
+  $("block-field").hidden = $("detail-mode").value !== "block";
+  $("font-size-field").hidden = $("detail-mode").value !== "font";
+  $("characters-field").hidden = $("charset").value !== "custom";
+  $("custom-page").hidden = $("page-size").value !== "custom";
   const image = images.find((item) => item.id === selected);
   if (!image) return;
-  const controls = document.querySelectorAll("#settings input");
+  const dimensions = image[$("auto-orient").checked ? "oriented_dimensions" : "stored_dimensions"];
+  $("dimensions").textContent = `Effective image: ${dimensions[0]} × ${dimensions[1]} pixels`;
+  $("preview").classList.toggle("unoriented", !$("auto-orient").checked);
+  let orientation = document.querySelector('input[name="orientation"]:checked').value;
+  if (orientation === "auto") orientation = dimensions[0] > dimensions[1] ? "landscape" : "portrait";
+  $("effective-orientation").textContent = `Page: ${orientation}.`;
+  let page = $("page-size").value === "Letter" ? [8.5, 11] :
+    $("page-size").value === "A4" ? [210 / 25.4, 297 / 25.4] :
+      [Number($("page-width").value), Number($("page-height").value)];
+  if (!page.every((n) => Number.isFinite(n) && n > 0 && n <= 200)) {
+    $("page-illustration").hidden = true;
+    $("effective-orientation").textContent += " Enter valid dimensions to show the layout.";
+    return;
+  }
+  $("page-illustration").hidden = false;
+  page = [Math.min(...page), Math.max(...page)];
+  if (orientation === "landscape") page.reverse();
+  const scale = 200 / Math.max(...page);
+  const width = page[0] * scale, height = page[1] * scale;
+  const x = (220 - width) / 2, y = (220 - height) / 2;
+  const margin = Number($("margin").value);
+  const inset = Number.isFinite(margin) && margin >= 0 ? Math.min(margin * scale, Math.min(width, height) / 2) : 0;
+  for (const [id, attrs] of [
+    ["page-outline", { x, y, width, height }],
+    ["page-content", { x: x + inset, y: y + inset, width: width - 2 * inset, height: height - 2 * inset }],
+  ]) {
+    for (const [key, value] of Object.entries(attrs)) $(id).setAttribute(key, value);
+  }
+}
+
+function readSettings() {
+  const value = (id) => $(id).value;
+  const number = (id, label, min, max, integer = false, optional = false) => {
+    const raw = value(id);
+    if (optional && raw === "") return null;
+    const n = Number(raw);
+    if (raw === "" || !Number.isFinite(n) || n < min || n > max ||
+        (min === 0 && id !== "margin" && n === 0) || (integer && !Number.isSafeInteger(n))) {
+      throw new Error(label);
+    }
+    return n;
+  };
+  const mode = value("detail-mode"), charset = value("charset"), page = value("page-size");
+  const settings = {
+    color_aware: $("color-aware").checked, invert: $("invert").checked,
+    auto_orient: $("auto-orient").checked, color_managed: $("color-managed").checked,
+    tone_map: value("tone-map"), contrast: value("contrast"), detail_mode: mode,
+    block_size: mode === "block" ? number("block-size", "Block size must be a positive whole number.", 1, Number.MAX_SAFE_INTEGER, true) : null,
+    font_size: mode === "font" ? number("font-size", "Target font size must be greater than 0 and at most 1000 pt.", 0, 1000) : null,
+    charset, characters: charset === "custom" ? value("characters") : "",
+    font_path: value("font-path"), page_size: page,
+    page_width: page === "custom" ? number("page-width", "Custom width must be greater than 0 and at most 200 inches.", 0, 200) : null,
+    page_height: page === "custom" ? number("page-height", "Custom height must be greater than 0 and at most 200 inches.", 0, 200) : null,
+    orientation_mode: document.querySelector('input[name="orientation"]:checked').value,
+    margin: number("margin", "Margin must be a nonnegative number.", 0, Number.MAX_VALUE),
+    leading_em: number("leading-em", "Line spacing must be greater than 0 and at most 10 em.", 0, 10, false, true),
+    dpi: number("dpi", "Measurement DPI must be a whole number between 1 and 1200.", 1, 1200, true),
+    palette_cache: $("palette-cache").checked, converter: value("converter"), verbose: $("verbose").checked,
+  };
+  if (settings.color_aware && settings.contrast === "1") throw new Error("Color-aware output cannot use contrast 1.");
+  if (charset === "custom" && (!settings.characters || [...settings.characters].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) > 126) ||
+      new Set(settings.characters).size !== settings.characters.length)) throw new Error("Custom characters must be unique printable ASCII characters.");
+  if (!settings.font_path) throw new Error("Choose a compatible local TrueType font.");
+  const dimensions = page === "Letter" ? [8.5, 11] : page === "A4" ? [210 / 25.4, 297 / 25.4] : [settings.page_width, settings.page_height];
+  if (settings.margin * 2 >= Math.min(...dimensions)) throw new Error("Margins must leave usable space on the page.");
+  if (!settings.converter.trim()) throw new Error("Enter the converter executable path.");
+  return settings;
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const image = images.find((item) => item.id === selected);
+  if (!image) return;
+  try {
+    const settings = readSettings();
+    saving = true;
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #file-picker")
+      .forEach((control) => { control.disabled = true; });
+    const response = await request(`/api/images/${image.id}/settings`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings),
+    });
+    Object.assign(image, await response.json());
+    dirty = false;
+    render();
+  } catch (error) {
+    $("settings-error").textContent = error.message;
+    $("settings-error").hidden = false;
+    $("settings-error").focus();
+  } finally {
+    saving = false;
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #file-picker")
+      .forEach((control) => { control.disabled = false; });
+    updateSettingsDisplay();
+  }
+}
+
+async function saveOrientation() {
+  const image = images.find((item) => item.id === selected);
+  if (!image) return;
+  saving = true;
+  const controls = document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker');
   controls.forEach((control) => { control.disabled = true; });
   try {
     const response = await request(`/api/images/${image.id}/orientation`, {
@@ -137,11 +310,44 @@ async function updateOrientation() {
       }),
     });
     Object.assign(image, await response.json());
+    const thumb = document.querySelector(`.image-item[data-image-id="${image.id}"] img`);
+    if (thumb) thumb.classList.toggle("unoriented", !image.variant.auto_orient);
+    $("settings-status").textContent = dirty ? "Unsaved changes." : "Orientation saved for this variant.";
   } catch (error) {
-    message(`${image.name}: ${error.message}`);
+    $("auto-orient").checked = image.variant.auto_orient;
+    document.querySelector(`input[name="orientation"][value="${image.variant.orientation_mode}"]`).checked = true;
+    message(`${image.name}: unable to save orientation: ${error.message}`);
   } finally {
-    controls.forEach((control) => { control.disabled = false; });
-    render();
+    saving = false;
+    document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker')
+      .forEach((control) => { control.disabled = false; });
+    updateSettingsDisplay();
+  }
+}
+
+async function uploadFont(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const imageId = selected;
+  try {
+    if (file.size > 10 * 1024 * 1024) throw new Error("Font exceeds the 10 MiB limit.");
+    event.target.disabled = true;
+    const response = await request("/api/fonts", {
+      method: "POST", headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(file.name) }, body: file,
+    });
+    const font = await response.json();
+    fonts.push(font);
+    if (selected === imageId) {
+      populateFonts(font.path);
+      dirty = true;
+      $("settings-status").textContent = "Unsaved changes.";
+    }
+    message(`Validated font ${file.name}.`, true);
+  } catch (error) {
+    message(`${file.name}: ${error.message}`);
+  } finally {
+    event.target.disabled = false;
+    event.target.value = "";
   }
 }
 
@@ -157,9 +363,25 @@ for (const eventName of ["dragleave", "drop"]) {
   drop.addEventListener(eventName, (event) => { event.preventDefault(); drop.classList.remove("dragging"); });
 }
 drop.addEventListener("drop", (event) => addFiles(Array.from(event.dataTransfer.files)));
-$("auto-orient").addEventListener("change", updateOrientation);
-document.querySelectorAll('input[name="orientation"]').forEach((input) => input.addEventListener("change", updateOrientation));
+$("settings-form").addEventListener("submit", saveSettings);
+$("settings-form").addEventListener("input", (event) => {
+  if (event.target.id === "font-file") return;
+  if (event.target.id === "auto-orient" || event.target.name === "orientation") {
+    updateSettingsDisplay();
+    saveOrientation();
+    return;
+  }
+  dirty = true;
+  $("settings-status").textContent = "Unsaved changes.";
+  $("settings-error").hidden = true;
+  updateSettingsDisplay();
+});
+$("font-file").addEventListener("change", uploadFont);
+window.addEventListener("beforeunload", (event) => {
+  if (dirty) event.preventDefault();
+});
 $("close-session").addEventListener("click", async () => {
+  if (dirty && !confirm("Close the session and discard unsaved settings?")) return;
   try {
     await request("/api/shutdown", { method: "POST", body: "" });
     sessionStorage.removeItem("ascii-session-token");
@@ -174,6 +396,7 @@ $("close-session").addEventListener("click", async () => {
 
 async function restore() {
   try {
+    fonts = await (await request("/api/fonts")).json();
     const response = await request("/api/images");
     for (const image of await response.json()) {
       images.push(image);

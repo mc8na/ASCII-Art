@@ -10,7 +10,7 @@ and Little CMS development packages (for example, libpng-dev, libjpeg-dev,
 libwebp-dev, libexif-dev, and liblcms2-dev on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
 
-Local browser app (image-intake checkpoint):
+Local browser app (settings checkpoint):
 
 After building the converter, start the app with:
 
@@ -24,7 +24,13 @@ an independent original variant per image. It limits each upload to 50 MiB and
 50 million pixels. PPM images do not have browser thumbnails. Preview
 orientation depends on browser support; the displayed effective dimensions
 and selected page orientation determine the intended conversion settings.
-PDF generation and other settings are not implemented in this checkpoint.
+Each variant has independent settings; orientation changes save automatically.
+Select Save settings for other changes before switching images. Compatible
+local monospaced TrueType fonts are listed, and another
+.ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
+the private session. If no compatible font is found, select one explicitly.
+The layout illustration is proportional and is not a preview of the artwork.
+PDF generation and variant duplication are not implemented in this checkpoint.
 
 Use "Close session" in the app or Ctrl-C in the terminal to stop the server and
 remove its private session files. Closing the browser tab alone does not stop

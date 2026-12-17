@@ -114,6 +114,78 @@ class LocalAppTests(unittest.TestCase):
                 self.assertEqual(image["variant"]["page_orientation"],
                                  "portrait" if orientation >= 5 else "landscape")
 
+    def test_variant_settings_are_validated_independently_and_preserve_orientation(self):
+        first = self.add(png(3, 2, 6), "first.png")
+        second = self.add(png(2, 2), "second.png")
+        settings = first["variant"]["settings"].copy()
+        self.assertTrue(settings["auto_orient"])
+        self.assertEqual(settings["tone_map"], "palette-range")
+        self.assertEqual(settings["detail_mode"], "automatic")
+        self.assertEqual(settings["charset"], "balanced")
+        self.assertEqual(settings["dpi"], 300)
+        if not settings["font_path"]:
+            self.skipTest("No compatible font available")
+        settings.update(invert=True, auto_orient=False, orientation_mode="portrait",
+                        detail_mode="block", block_size=2)
+        updated = self.images.update_settings(first["id"], settings)
+        self.assertEqual(updated["variant"]["page_orientation"], "portrait")
+        self.assertEqual(updated["effective_dimensions"], [3, 2])
+        self.assertTrue(updated["variant"]["settings"]["invert"])
+        settings["auto_orient"] = True
+        updated = self.images.update_settings(first["id"], settings)
+        self.assertEqual(updated["variant"]["page_orientation"], "portrait")
+        settings.update(auto_orient=False, orientation_mode="auto")
+        updated = self.images.update_settings(first["id"], settings)
+        self.assertEqual(updated["variant"]["page_orientation"], "landscape")
+        self.assertFalse(self.images.get(second["id"])["variant"]["settings"]["invert"])
+        self.assertEqual(self.images.get(second["id"])["variant"]["page_orientation"], "portrait")
+
+    def test_invalid_settings_rejected_without_changing_saved_variant(self):
+        image = self.add(png(3, 2))
+        valid = image["variant"]["settings"]
+        if not valid["font_path"]:
+            self.skipTest("No compatible font available")
+        cases = [
+            {"color_aware": True, "contrast": "1"},
+            {"detail_mode": "block", "block_size": 0},
+            {"detail_mode": "block", "block_size": 2, "font_size": 12},
+            {"detail_mode": "font", "font_size": 1001},
+            {"detail_mode": "automatic", "font_size": 12},
+            {"charset": "custom", "characters": ""},
+            {"charset": "custom", "characters": "aa"},
+            {"charset": "custom", "characters": "é"},
+            {"charset": "balanced", "characters": "A"},
+            {"page_size": "custom", "page_width": 0, "page_height": 11},
+            {"page_size": "custom", "page_width": 201, "page_height": 11},
+            {"page_size": "custom", "page_width": float("nan"), "page_height": 11},
+            {"margin": 4.25}, {"leading_em": 0}, {"leading_em": 11},
+            {"dpi": 0}, {"dpi": 1201}, {"dpi": True},
+            {"font_path": "/does/not/exist.ttf"}, {"converter": "/does/not/exist"},
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                settings = {**valid, **changes}
+                with self.assertRaises(ValueError):
+                    self.images.update_settings(image["id"], settings)
+                self.assertEqual(self.images.get(image["id"])["variant"]["settings"], valid)
+        valid_custom = {**valid, "detail_mode": "font", "font_size": 12,
+                        "charset": "custom", "characters": " .@",
+                        "page_size": "custom", "page_width": 24, "page_height": 36,
+                        "leading_em": 1.2}
+        self.images.update_settings(image["id"], valid_custom)
+
+    def test_font_upload_is_validated_and_scoped_to_session(self):
+        if not self.images.fonts:
+            self.skipTest("No compatible font available")
+        font = Path(self.images.fonts[0]["path"])
+        added = self.images.add_font(io.BytesIO(font.read_bytes()), "custom.ttf")
+        self.assertTrue(Path(added["path"]).is_relative_to(self.session.path))
+        self.assertIn(added, self.images.list_fonts())
+        before = set(self.session.path.iterdir())
+        with self.assertRaises(ValueError):
+            self.images.add_font(io.BytesIO(b"not a font"), "invalid.ttf")
+        self.assertEqual(set(self.session.path.iterdir()), before)
+
     def test_http_intake_origin_protection_and_shutdown(self):
         server = local_app.AppServer(self.images)
         thread = threading.Thread(target=server.serve_forever)
@@ -145,6 +217,19 @@ class LocalAppTests(unittest.TestCase):
         status, listing = request("GET", "/api/images", headers=auth)
         self.assertEqual(status, 200)
         self.assertEqual(listing[0]["id"], image["id"])
+        status, fonts = request("GET", "/api/fonts", headers=auth)
+        self.assertEqual(status, 200)
+        if fonts:
+            settings = image["variant"]["settings"]
+            status, updated = request("POST", f"/api/images/{image['id']}/settings",
+                                      json.dumps({**settings, "invert": True}), auth)
+            self.assertEqual(status, 200)
+            self.assertTrue(updated["variant"]["settings"]["invert"])
+            status, error = request("POST", f"/api/images/{image['id']}/settings",
+                                    json.dumps({**settings, "color_aware": True, "contrast": "1"}), auth)
+            self.assertEqual(status, 400)
+            self.assertIn("contrast", error["error"])
+            self.assertTrue(self.images.get(image["id"])["variant"]["settings"]["invert"])
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
         connection.request("GET", f"/api/images/{image['id']}/source", headers=auth)
         response = connection.getresponse()
