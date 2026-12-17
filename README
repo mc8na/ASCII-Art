@@ -10,6 +10,29 @@ and Little CMS development packages (for example, libpng-dev, libjpeg-dev,
 libwebp-dev, libexif-dev, and liblcms2-dev on Debian/Ubuntu):
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
 
+Local browser app (image-intake checkpoint):
+
+After building the converter, start the app with:
+
+python3 local_app.py
+
+It opens a browser on a loopback-only local server. If the browser does not open,
+copy the printed URL into it; the URL grants access to the current session, so
+do not share it. The app accepts PNG, JPEG, still WebP, and P6 PPM images by
+file picker or drag-and-drop, validates them with the converter, and creates
+an independent original variant per image. It limits each upload to 50 MiB and
+50 million pixels. PPM images do not have browser thumbnails. Preview
+orientation depends on browser support; the displayed effective dimensions
+and selected page orientation determine the intended conversion settings.
+PDF generation and other settings are not implemented in this checkpoint.
+
+Use "Close session" in the app or Ctrl-C in the terminal to stop the server and
+remove its private session files. Closing the browser tab alone does not stop
+the server. If the process is interrupted, the next app launch cleans up
+verified inactive app sessions; active sessions and unrelated directories are
+left alone. Session images and settings are not retained after shutdown.
+This launcher uses POSIX file locking and is intended for macOS and Linux.
+
 Run:
 ./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert] [--auto-orient] [--color-managed]
 

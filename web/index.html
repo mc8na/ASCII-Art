@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ASCII Art PDF</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div><p class="eyebrow">LOCAL IMAGE WORKSPACE</p><h1>ASCII Art PDF</h1></div>
+    <button id="close-session" class="secondary" type="button">Close session</button>
+  </header>
+  <main>
+    <section class="intro">
+      <div>
+        <h2>Make something from pixels.</h2>
+        <p>Prepare your images for ASCII art. Your images and settings stay on this computer.</p>
+      </div>
+      <span class="badge">Phase 2 · Image intake</span>
+    </section>
+
+    <section id="drop-zone" class="drop-zone" aria-labelledby="drop-title">
+      <div class="drop-icon" aria-hidden="true">+</div>
+      <div>
+        <h2 id="drop-title">Drop images here</h2>
+        <p>PNG, JPEG, still WebP, or P6 PPM · up to 50 MiB each</p>
+        <input id="file-picker" class="file-input" type="file" multiple aria-label="Choose images"
+               accept=".png,.jpg,.jpeg,.webp,.ppm,image/png,image/jpeg,image/webp,image/x-portable-pixmap">
+      </div>
+    </section>
+    <div id="messages" role="status" aria-live="polite"></div>
+    <div class="workspace">
+      <section class="panel">
+        <div class="panel-heading"><div><p class="eyebrow">YOUR WORKSPACE</p><h2>Images &amp; variants</h2></div>
+          <span id="image-count" class="count">0</span></div>
+        <p class="muted">Each image starts with its own original variant.</p>
+        <div id="image-list" class="image-list"></div>
+        <p id="empty-list" class="empty">Your selected images will appear here.</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-heading"><div><p class="eyebrow">SELECTED VARIANT</p><h2>Image setup</h2></div></div>
+        <div id="empty-settings" class="empty">Choose an image to see its settings and preview.</div>
+        <div id="settings" hidden>
+          <div class="preview"><img id="preview" alt=""><span id="preview-fallback" hidden>Preview unavailable for P6 PPM</span></div>
+          <p class="muted">Preview orientation depends on browser support; dimensions below control conversion.</p>
+          <h3 id="selected-name"></h3>
+          <p id="dimensions" class="muted"></p>
+          <label class="check"><input id="auto-orient" type="checkbox">
+            <span><strong>Auto-orient image</strong><small>Apply the image's orientation metadata before conversion.</small></span>
+          </label>
+          <fieldset>
+            <legend>Page orientation</legend>
+            <p class="muted">Automatic follows the effective image orientation; square images use portrait.</p>
+            <div class="radio-row">
+              <label><input type="radio" name="orientation" value="auto"> Automatic</label>
+              <label><input type="radio" name="orientation" value="portrait"> Portrait</label>
+              <label><input type="radio" name="orientation" value="landscape"> Landscape</label>
+            </div>
+          </fieldset>
+          <p>Page: <strong id="effective-orientation"></strong></p>
+          <p class="notice">Settings and PDF generation are coming in later phases.</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
