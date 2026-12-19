@@ -822,6 +822,7 @@ class ImageSession:
         mode = f"{'oriented' if auto_orient else 'stored'}-{'managed' if color_managed else 'plain'}"
         cache_path = self.source_thumbnail_directory / f"{image_id}-{mode}.png"
         source_path = self.directory / f"{image_id}.image"
+        is_ppm = media_type(source_path) == "image/x-portable-pixmap"
         with self.source_thumbnail_lock:
             try:
                 cached = (cache_path.read_bytes()
@@ -841,9 +842,9 @@ class ImageSession:
             try:
                 command = [str(self.converter), "--thumbnail", str(source_path),
                            str(temporary_path), str(SOURCE_THUMBNAIL_MAX_EDGE)]
-                if auto_orient:
+                if not is_ppm and auto_orient:
                     command.append("--auto-orient")
-                if color_managed:
+                if not is_ppm and color_managed:
                     command.append("--color-managed")
                 process_env = os.environ.copy()
                 process_env["TMPDIR"] = str(self.directory)
@@ -853,14 +854,22 @@ class ImageSession:
                                             text=True, encoding="utf-8", errors="replace",
                                             timeout=120, env=process_env)
                 except subprocess.TimeoutExpired as exc:
+                    if is_ppm:
+                        raise ValueError("PPM thumbnail generation timed out after 120 seconds.") from exc
                     raise ValueError("HEIF thumbnail generation timed out after 120 seconds.") from exc
                 if result.returncode:
-                    detail = result.stderr.strip() or result.stdout.strip() or "HEIF decoder failed."
+                    detail = result.stderr.strip() or result.stdout.strip() or "Image decoder failed."
+                    if is_ppm:
+                        raise ValueError(f"Unable to decode PPM thumbnail: {detail[-2000:]}")
                     raise ValueError(f"Unable to decode HEIF thumbnail: {detail[-2000:]}")
                 if temporary_path.stat().st_size > SOURCE_THUMBNAIL_MAX_BYTES:
+                    if is_ppm:
+                        raise ValueError("PPM thumbnail exceeded the 4 MiB PNG size limit.")
                     raise ValueError("HEIF thumbnail exceeded the 4 MiB PNG size limit.")
                 data = temporary_path.read_bytes()
                 if not self._valid_source_thumbnail(data):
+                    if is_ppm:
+                        raise ValueError("PPM decoder did not produce a valid bounded PNG thumbnail.")
                     raise ValueError("HEIF decoder did not produce a valid bounded PNG thumbnail.")
                 os.chmod(temporary_path, 0o600)
                 os.replace(temporary_path, cache_path)
@@ -1573,6 +1582,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(404, {"error": "Image not found."})
                 return
             try:
+                if image["media_type"] == "image/x-portable-pixmap":
+                    if has_source_query:
+                        self.json_response(404, {"error": "Not found."})
+                        return
+                    data = self.server.session.source_thumbnail(image["id"], False, False)
+                    self.respond(200, data, "image/png")
+                    return
                 if image["media_type"] == "image/heif":
                     settings = image["variant"]["settings"]
                     auto_orient = bool(settings["auto_orient"] and

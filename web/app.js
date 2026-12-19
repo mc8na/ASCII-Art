@@ -507,7 +507,6 @@ async function request(path, options = {}) {
 }
 
 async function loadThumbnail(image) {
-  if (image.media_type === "image/x-portable-pixmap") return;
   const settings = image.variant?.settings || {};
   const autoOrient = Boolean(settings.auto_orient && !settings.use_stored_orientation);
   const colorManaged = Boolean(settings.color_managed && !settings.retry_without_color_profile);
@@ -628,8 +627,7 @@ function render(options = {}) {
   const src = thumbnails.get(image.id);
   $("preview").hidden = !src;
   $("preview-fallback").hidden = !!src;
-  $("preview-fallback").textContent = image.media_type === "image/x-portable-pixmap" ?
-    "Preview unavailable for P6 PPM" : "Preview unavailable";
+  $("preview-fallback").textContent = "Preview unavailable";
   if (src) {
     $("preview").src = src;
     $("preview").alt = `Preview of ${image.name}`;

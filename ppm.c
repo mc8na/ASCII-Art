@@ -496,6 +496,105 @@ static bool isSRGBChromaticity(double x, double y, double expectedX, double expe
            deltaY >= -0.00005 && deltaY <= 0.00005;
 }
 
+static bool writePPMThumbnail(const char *filename, const Image *img)
+{
+    size_t width = img->width, height = img->height;
+    if (width > img->thumbnailMaxEdge || height > img->thumbnailMaxEdge) {
+        if (width >= height) {
+            height = (size_t)((long double)height * img->thumbnailMaxEdge / width + 0.5L);
+            width = img->thumbnailMaxEdge;
+        } else {
+            width = (size_t)((long double)width * img->thumbnailMaxEdge / height + 0.5L);
+            height = img->thumbnailMaxEdge;
+        }
+        if (!width)
+            width = 1;
+        if (!height)
+            height = 1;
+    }
+
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png) {
+        fprintf(stderr, "Unable to allocate thumbnail encoder\n");
+        return false;
+    }
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, NULL);
+        fprintf(stderr, "Unable to allocate thumbnail metadata\n");
+        return false;
+    }
+    FILE *output = fopen(filename, "wb");
+    if (!output) {
+        png_destroy_write_struct(&png, &info);
+        fprintf(stderr, "Unable to create thumbnail: %s\n", strerror(errno));
+        return false;
+    }
+    unsigned char *row = malloc(width * 3);
+    if (!row) {
+        fclose(output);
+        png_destroy_write_struct(&png, &info);
+        fprintf(stderr, "Unable to allocate thumbnail row\n");
+        return false;
+    }
+
+    if (setjmp(png_jmpbuf(png))) {
+        free(row);
+        fclose(output);
+        png_destroy_write_struct(&png, &info);
+        fprintf(stderr, "Unable to write thumbnail PNG\n");
+        return false;
+    }
+    png_init_io(png, output);
+    png_set_compression_level(png, 6);
+    png_set_IHDR(png, info, (png_uint_32)width, (png_uint_32)height,
+                 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+
+    if (fflush(img->rgb) != 0) {
+        fprintf(stderr, "Unable to finish PPM thumbnail raster\n");
+        free(row);
+        fclose(output);
+        png_destroy_write_struct(&png, &info);
+        return false;
+    }
+    for (size_t y = 0; y < height; ++y) {
+        size_t sourceY = (size_t)(((long double)y + 0.5L) * img->height / height);
+        for (size_t x = 0; x < width; ++x) {
+            size_t sourceX = (size_t)(((long double)x + 0.5L) * img->width / width);
+            if (fseek(img->rgb, (long)((sourceY * img->width + sourceX) * sizeof(uint16_t) * 3), SEEK_SET) != 0) {
+                fprintf(stderr, "Unable to seek PPM thumbnail raster\n");
+                free(row);
+                fclose(output);
+                png_destroy_write_struct(&png, &info);
+                return false;
+            }
+            uint16_t rgb[3];
+            if (fread(rgb, sizeof(rgb), 1, img->rgb) != 1) {
+                fprintf(stderr, "Unable to read PPM thumbnail raster\n");
+                free(row);
+                fclose(output);
+                png_destroy_write_struct(&png, &info);
+                return false;
+            }
+            for (size_t channel = 0; channel < 3; ++channel) {
+                uint32_t value = ((uint32_t)rgb[channel] * 255u + img->maxValue / 2u) / img->maxValue;
+                row[x * 3 + channel] = (unsigned char)(value > 255u ? 255u : value);
+            }
+        }
+        png_write_row(png, row);
+    }
+    png_write_end(png, info);
+    free(row);
+    png_destroy_write_struct(&png, &info);
+    if (fclose(output) != 0) {
+        fprintf(stderr, "Unable to finish thumbnail: %s\n", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 static bool readPPM(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     ReadResult result;
@@ -540,6 +639,8 @@ static bool readPPM(FILE *fp, const char *filename, Image *img, bool dimensionsO
     if (dimensionsOnly)
         return true;
 
+    if (img->thumbnailPath)
+        img->colorAware = true;
     if (!startImage(img))
         return false;
     for (size_t i = 0; i < img->width * img->height; ++i) {
@@ -555,7 +656,9 @@ static bool readPPM(FILE *fp, const char *filename, Image *img, bool dimensionsO
         if (!stagePixel(img, samples[0], samples[1], samples[2]))
             return false;
     }
-    return true;
+    if (img->thumbnailPath)
+        img->thumbnailWritten = writePPMThumbnail(img->thumbnailPath, img);
+    return img->thumbnailWritten || !img->thumbnailPath;
 }
 
 typedef bool (*Decoder)(FILE *, const char *, Image *, bool);
@@ -564,6 +667,7 @@ static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsO
 static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool writePPMThumbnail(const char *filename, const Image *img);
 
 typedef struct {
     png_structp png;
@@ -2257,11 +2361,12 @@ int main(int argc, char *argv[])
         Image img = {0};
         if (argc < 5 || !parsePositiveSize(argv[4], &img.thumbnailMaxEdge) ||
             img.thumbnailMaxEdge > 512) {
-            fprintf(stderr, "Usage: %s --thumbnail <input_heif> <output_png> MAX_EDGE "
+            fprintf(stderr, "Usage: %s --thumbnail <input_image> <output_png> MAX_EDGE "
                             "[--auto-orient] [--color-managed]\n", argv[0]);
             return 1;
         }
         img.thumbnailPath = argv[3];
+        img.colorAware = true;
         for (int i = 5; i < argc; ++i) {
             if (strcmp(argv[i], "--auto-orient") == 0 && !img.autoOrient)
                 img.autoOrient = true;

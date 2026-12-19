@@ -72,6 +72,53 @@ class LocalAppTests(unittest.TestCase):
     def add(self, data, name="image.png"):
         return self.images.add(io.BytesIO(data), name)
 
+    def test_ppm_source_thumbnail_endpoint_auth_cache_and_limits(self):
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+
+        ppm = b"P6\n4 2\n255\n" + b"\xff\x00\x00" * 8
+        image = self.add(ppm, "preview.ppm")
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", f"/api/images/{image['id']}/source")
+        response = connection.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", f"/api/images/{image['id']}/source", headers=auth)
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(body.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(png_dimensions(body), (4, 2))
+        cache_files = list((self.session.path / "source-thumbnails").iterdir())
+        self.assertEqual(len(cache_files), 1)
+        self.assertEqual(cache_files[0].stat().st_mode & 0o777, 0o600)
+
+        cached = cache_files[0].read_bytes()
+        cache_files[0].chmod(0o400)
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", f"/api/images/{image['id']}/source", headers=auth)
+        response = connection.getresponse()
+        reused = response.read()
+        connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(reused, cached)
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", f"/api/images/{image['id']}/source?auto_orient=1", headers=auth)
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        self.assertEqual(response.status, 404)
+
     def test_heif_upload_preview_pdf_and_cleanup(self):
         fixture = (ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes()
         image = self.add(fixture, "renamed.dat")

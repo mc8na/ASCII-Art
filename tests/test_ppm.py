@@ -1,5 +1,6 @@
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,22 @@ class PPMCLITests(unittest.TestCase):
             capture_output=True,
             timeout=10,
         )
+
+    def test_source_thumbnail_supports_8_and_16_bit_ppm(self):
+        for maximum, width_scale in ((255, 1), (65535, 2)):
+            with self.subTest(maximum=maximum):
+                image = self.directory / f"thumbnail-{maximum}.ppm"
+                raster = b"".join(
+                    value.to_bytes(width_scale, "big") * 3
+                    for value in (0, 128, 255)
+                )
+                image.write_bytes(f"P6\n3 1\n{maximum}\n".encode() + raster)
+                thumbnail = self.directory / f"thumbnail-{maximum}.png"
+                result = self.run_ppm("--thumbnail", image, thumbnail, 2)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = thumbnail.read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">II", data[16:24]), (2, 1))
 
     def test_grayscale_mapping_with_and_without_contrast(self):
         image = self.directory / "sample.ppm"

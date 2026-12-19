@@ -20,13 +20,13 @@ Build the native converter before integration tests:
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-   $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
+   $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif)
 ```
 
 Use pkg-config flags when available so non-system prefixes such as MacPorts
 `/opt/local` supply both headers (including `jpeglib.h`) and libraries. If
 pkg-config metadata is unavailable, use the platform's include and linker paths
-with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2`. Do not install native
+with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2 -lheif`. Do not install native
 packages automatically; report the missing package and give the user the
 appropriate package-manager command.
 
@@ -43,8 +43,10 @@ for the user's approval before changing agent guidance.
 3. Run `python3 -B -m unittest discover -s tests -v` only when the task warrants
    the complete suite or as the final verification for a broad change.
 4. Run the smallest relevant CLI tests before escalating to the full suite.
-5. Start `./launch_app.sh --no-browser` only after verifying `ppm-ascii`.
-6. Use `curl` with a loopback URL to verify a page response; do not report browser
+5. For source-thumbnail changes, add or run a PPM `--thumbnail` smoke test and
+   the nearby HEIC thumbnail test when HEIC support is available.
+6. Start `./launch_app.sh --no-browser` only after verifying `ppm-ascii`.
+7. Use `curl` with a loopback URL to verify a page response; do not report browser
    interactions that were not manually exercised.
 
 Report passed/skipped test counts and explain missing native packages or
