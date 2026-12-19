@@ -30,7 +30,13 @@ local monospaced TrueType fonts are listed, and another
 .ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
 the private session. If no compatible font is found, select one explicitly.
 The layout illustration is proportional and is not a preview of the artwork.
-PDF generation and variant duplication are not implemented in this checkpoint.
+Variants can be added, duplicated, renamed, and removed. Apply settings to all
+copies conversion settings across variants and recalculates automatic image
+orientation for each image; filenames and destinations are preserved. Batch and
+per-variant destinations are available for browser downloads or a local folder.
+Filename conflicts are detected within a batch and against existing local PDFs.
+PDF conversion, final publication, and browser/ZIP downloads are implemented in
+later checkpoints.
 
 Use "Close session" in the app or Ctrl-C in the terminal to stop the server and
 remove its private session files. Closing the browser tab alone does not stop

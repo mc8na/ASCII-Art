@@ -44,6 +44,17 @@
         <div class="panel-heading"><div><p class="eyebrow">SELECTED VARIANT</p><h2>Image setup</h2></div></div>
         <div id="empty-settings" class="empty">Choose an image to see its settings and preview.</div>
         <div id="settings" hidden>
+          <div class="variant-toolbar">
+            <label class="field" for="variant-select">Variant
+              <select id="variant-select"></select>
+            </label>
+            <div class="button-row">
+              <button id="add-variant" class="secondary" type="button">Add variant</button>
+              <button id="duplicate-variant" class="secondary" type="button">Duplicate</button>
+              <button id="rename-variant" class="secondary" type="button">Rename</button>
+              <button id="remove-variant" class="secondary danger" type="button">Remove</button>
+            </div>
+          </div>
           <div class="preview"><img id="preview" alt=""><span id="preview-fallback" hidden>Preview unavailable for P6 PPM</span></div>
           <p class="muted">Preview orientation depends on browser support; dimensions below control conversion.</p>
           <h3 id="selected-name"></h3>
@@ -149,11 +160,39 @@
             <p id="settings-error" class="form-error" role="alert" tabindex="-1" hidden></p>
             <p id="settings-status" role="status" aria-live="polite"></p>
             <button type="submit" id="save-settings">Save settings</button>
+            <button id="apply-all" class="secondary" type="button">Apply settings to all</button>
           </form>
-          <p class="notice">PDF generation is coming in a later phase.</p>
+          <p class="notice">Destination setup is available now. PDF generation is completed in a later phase.</p>
         </div>
       </section>
     </div>
+    <section class="panel destination-panel">
+      <div class="panel-heading"><div><p class="eyebrow">OUTPUT</p><h2>Destination and filenames</h2></div></div>
+      <fieldset>
+        <legend>Batch destination</legend>
+        <div class="radio-row">
+          <label><input type="radio" name="batch-destination" value="browser" checked> Browser downloads</label>
+          <label><input type="radio" name="batch-destination" value="folder"> Local folder</label>
+        </div>
+        <div id="folder-controls" class="field-grid" hidden>
+          <label class="field" for="folder-path">Local folder
+            <input id="folder-path" type="text" placeholder="/Users/name/Desktop/PDFs" autocomplete="off">
+          </label>
+          <button id="choose-folder" class="secondary" type="button">Choose folder…</button>
+        </div>
+        <p id="folder-status" class="muted"></p>
+      </fieldset>
+      <fieldset>
+        <legend>Variants</legend>
+        <div id="variant-files" class="variant-files"></div>
+      </fieldset>
+      <div class="button-row">
+        <button id="check-collisions" class="secondary" type="button">Check filename conflicts</button>
+        <button id="download-selected" class="secondary" type="button" disabled>Download selected PDF</button>
+        <button id="download-zip" class="secondary" type="button" disabled>Download ZIP</button>
+      </div>
+      <p id="collision-status" class="muted" role="status" aria-live="polite"></p>
+    </section>
   </main>
 </body>
 </html>

@@ -114,6 +114,66 @@ class LocalAppTests(unittest.TestCase):
                 self.assertEqual(image["variant"]["page_orientation"],
                                  "portrait" if orientation >= 5 else "landscape")
 
+    def test_phase4_variant_management_destinations_and_collisions(self):
+        first = self.add(png(3, 2, 6), "first.png")
+        second = self.add(png(2, 2), "second.png")
+        original_id = first["variant"]["id"]
+        duplicated = self.images.duplicate_variant(first["id"], original_id, "Copy")
+        copy_variant = next(
+            variant for variant in duplicated["variants"] if variant["name"] == "Copy"
+        )
+        self.assertEqual(len(duplicated["variants"]), 2)
+        self.assertNotEqual(copy_variant["id"], original_id)
+        self.assertEqual(copy_variant["filename"], "first-original-2.pdf")
+
+        renamed = self.images.rename_variant(
+            first["id"], copy_variant["id"], "Large", "large.pdf"
+        )
+        copy_variant = next(
+            variant for variant in renamed["variants"] if variant["name"] == "Large"
+        )
+        self.assertEqual(copy_variant["filename"], "large.pdf")
+
+        destination = self.images.set_batch_destination("folder", self.temp.name)
+        self.assertEqual(destination["mode"], "folder")
+        overridden = self.images.set_variant_destination(
+            first["id"], copy_variant["id"], {"mode": "browser"}
+        )
+        copy_variant = next(
+            variant for variant in overridden["variants"] if variant["name"] == "Large"
+        )
+        self.assertEqual(copy_variant["destination"]["mode"], "browser")
+        overridden = self.images.set_variant_destination(
+            first["id"], copy_variant["id"], {"mode": "batch"}
+        )
+
+        for variant in duplicated["variants"]:
+            self.images.rename_variant(first["id"], variant["id"], filename="same.pdf")
+        report = self.images.collision_report()
+        self.assertEqual(len(report["conflicts"]), 1)
+        self.assertEqual(report["conflicts"][0]["kind"], "batch")
+
+        existing = Path(self.temp.name) / "existing.pdf"
+        existing.write_bytes(b"existing")
+        self.images.rename_variant(
+            second["id"], second["variant"]["id"], filename="existing.pdf"
+        )
+        self.images.set_batch_destination("folder", self.temp.name)
+        report = self.images.collision_report()
+        existing_conflicts = [
+            conflict for conflict in report["conflicts"] if conflict["kind"] == "existing"
+        ]
+        self.assertEqual(len(existing_conflicts), 1)
+        with self.assertRaises(ValueError):
+            local_app.safe_pdf_filename("../unsafe.pdf")
+        removed = self.images.remove_variant(
+            first["id"],
+            next(variant["id"] for variant in overridden["variants"] if variant["id"] != original_id),
+        )
+        self.assertEqual(len(removed["variants"]), 1)
+        with self.assertRaises(ValueError):
+            self.images.remove_variant(first["id"], removed["variants"][0]["id"])
+
     def test_variant_settings_are_validated_independently_and_preserve_orientation(self):
         first = self.add(png(3, 2, 6), "first.png")
         second = self.add(png(2, 2), "second.png")

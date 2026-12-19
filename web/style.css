@@ -56,4 +56,14 @@ legend { font-weight: 700; padding: 0 .3rem; }
 .notice { background: #f2f6f7; color: #52656e; padding: .8rem; border-radius: 7px; font-size: .9rem; }
 .message { border-left: 4px solid #b95443; background: #fff0ec; color: #753128; padding: .8rem 1rem; margin-top: .8rem; overflow-wrap: anywhere; }
 .message.info { border-color: #368979; background: #e8f7f2; color: #255a52; }
+.variant-toolbar { display: grid; gap: .5rem; }
+.button-row { display: flex; flex-wrap: wrap; gap: .5rem; }
+.button-row button { padding: .5rem .7rem; }
+button.danger { border-color: #9a4d43; background: #fff; color: #753128; }
+.destination-panel { margin-top: 1.25rem; }
+.destination-panel fieldset { margin: 1rem 0; }
+.variant-files { display: grid; gap: .55rem; }
+.variant-file-row { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(10rem, 1.4fr) minmax(8rem, .8fr); gap: .5rem; align-items: end; }
+.variant-file-row label { margin: 0; }
+.variant-file-row input, .variant-file-row select { width: 100%; padding: .55rem; border: 1px solid #aebdc1; border-radius: 6px; font: inherit; }
 @media (max-width: 700px) { .workspace { grid-template-columns: 1fr; } .intro { flex-direction: column; } .drop-zone { padding: 1.4rem; } }

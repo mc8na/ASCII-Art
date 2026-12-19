@@ -2,6 +2,7 @@
 """Local, session-only browser interface for image intake."""
 
 import argparse
+import copy
 import fcntl
 import json
 import os
@@ -252,6 +253,21 @@ def page_orientation(dimensions):
     return "landscape" if dimensions[0] > dimensions[1] else "portrait"
 
 
+def safe_pdf_filename(name):
+    if not isinstance(name, str):
+        raise ValueError("Filename must be text.")
+    name = name.strip()
+    if not name or len(name) > 255 or any(char in '\\/' or ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError("Use a filename without folders or control characters.")
+    stem = name[:-4] if name.lower().endswith(".pdf") else name
+    stem = stem.strip(" .")
+    if not stem:
+        raise ValueError("Filename must include a name.")
+    if stem in (".", ".."):
+        raise ValueError("Filename is not allowed.")
+    return stem + ".pdf"
+
+
 class ImageSession:
     def __init__(self, directory, converter):
         self.directory = Path(directory)
@@ -259,6 +275,20 @@ class ImageSession:
         self.images = {}
         self.lock = threading.Lock()
         self.fonts = list(local_fonts())
+        self.batch_destination = {"mode": "browser", "folder": None}
+
+    def _variant(self, image, variant_id=None):
+        variants = image.setdefault("variants", [])
+        if variants and "variant" not in image:
+            image["variant"] = variants[0]
+        if variant_id is None:
+            variant_id = image.get("selected_variant") or (variants[0]["id"] if variants else None)
+        for variant in variants:
+            if variant["id"] == variant_id:
+                image["selected_variant"] = variant_id
+                image["variant"] = variant
+                return variant
+        raise KeyError("Variant not found.")
 
     def add(self, source, name):
         image_id = secrets.token_hex(16)
@@ -289,6 +319,9 @@ class ImageSession:
             validation.unlink(missing_ok=True)
             variant = {
                 "id": secrets.token_hex(16),
+                "name": "Original",
+                "filename": safe_pdf_filename(Path(name).stem + "-original"),
+                "destination": None,
                 "auto_orient": True,
                 "orientation_mode": "auto",
                 "page_orientation": page_orientation(oriented),
@@ -298,7 +331,8 @@ class ImageSession:
             image = {
                 "id": image_id, "name": name, "media_type": kind,
                 "stored_dimensions": stored, "oriented_dimensions": oriented,
-                "effective_dimensions": oriented, "variant": variant,
+                "effective_dimensions": oriented, "variants": [variant], "variant": variant,
+                "selected_variant": variant["id"],
             }
             with self.lock:
                 self.images[image_id] = image
@@ -345,6 +379,225 @@ class ImageSession:
                 else settings["orientation_mode"]
             )
             return json.loads(json.dumps(image))
+
+    def select_variant(self, image_id, variant_id):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            self._variant(image, variant_id)
+            return json.loads(json.dumps(image))
+
+    def add_variant(self, image_id, name=None, filename=None, source_variant_id=None):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            source = self._variant(image, source_variant_id)
+            number = len(image["variants"]) + 1
+            variant = copy.deepcopy(source)
+            variant["id"] = secrets.token_hex(16)
+            variant["name"] = name.strip() if isinstance(name, str) and name.strip() else f"Variant {number}"
+            if filename is not None:
+                variant["filename"] = safe_pdf_filename(filename)
+            else:
+                base = safe_pdf_filename(Path(image["name"]).stem)[:-4]
+                variant["filename"] = safe_pdf_filename(f"{base}-variant-{number}")
+            variant["destination"] = None
+            variant["status"] = "not generated"
+            dimensions = image["oriented_dimensions" if variant["auto_orient"] else "stored_dimensions"]
+            variant["page_orientation"] = (
+                page_orientation(dimensions) if variant["orientation_mode"] == "auto"
+                else variant["orientation_mode"]
+            )
+            image["variants"].append(variant)
+            image["selected_variant"] = variant["id"]
+            image["variant"] = variant
+            return json.loads(json.dumps(image))
+
+    def duplicate_variant(self, image_id, variant_id, name=None):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            source = self._variant(image, variant_id)
+            number = len(image["variants"]) + 1
+            variant = copy.deepcopy(source)
+            variant["id"] = secrets.token_hex(16)
+            variant["name"] = (name.strip() if isinstance(name, str) and name.strip()
+                               else f"{source['name']} copy")
+            variant["filename"] = safe_pdf_filename(
+                f"{Path(source['filename']).stem}-{number}"
+            )
+            variant["status"] = "not generated"
+            image["variants"].append(variant)
+            image["selected_variant"] = variant["id"]
+            image["variant"] = variant
+            return json.loads(json.dumps(image))
+
+    def rename_variant(self, image_id, variant_id, name=None, filename=None):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            variant = self._variant(image, variant_id)
+            if name is not None:
+                if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+                    raise ValueError("Variant name must contain 1 to 100 characters.")
+                variant["name"] = name.strip()
+            if filename is not None:
+                variant["filename"] = safe_pdf_filename(filename)
+            return json.loads(json.dumps(image))
+
+    def remove_variant(self, image_id, variant_id):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            variants = image["variants"]
+            if len(variants) <= 1:
+                raise ValueError("Each image must keep at least one variant.")
+            if not any(variant["id"] == variant_id for variant in variants):
+                raise KeyError("Variant not found.")
+            image["variants"] = [variant for variant in variants if variant["id"] != variant_id]
+            if image.get("selected_variant") == variant_id:
+                image["selected_variant"] = image["variants"][0]["id"]
+            image["variant"] = next(
+                variant for variant in image["variants"]
+                if variant["id"] == image["selected_variant"]
+            )
+            return json.loads(json.dumps(image))
+
+    def update_variant_settings(self, image_id, variant_id, settings):
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            validate_settings(settings, self.fonts)
+            variant = self._variant(image, variant_id)
+            variant["settings"] = copy.deepcopy(settings)
+            variant["auto_orient"] = settings["auto_orient"]
+            variant["orientation_mode"] = settings["orientation_mode"]
+            dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+            variant["page_orientation"] = (
+                page_orientation(dimensions) if settings["orientation_mode"] == "auto"
+                else settings["orientation_mode"]
+            )
+            image["effective_dimensions"] = dimensions
+            return json.loads(json.dumps(image))
+
+    def apply_settings_to_all(self, settings):
+        with self.lock:
+            validate_settings(settings, self.fonts)
+            for image in self.images.values():
+                for variant in image.setdefault("variants", [image["variant"]]):
+                    variant["settings"] = copy.deepcopy(settings)
+                    variant["auto_orient"] = settings["auto_orient"]
+                    variant["orientation_mode"] = settings["orientation_mode"]
+                    dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+                    variant["page_orientation"] = (
+                        page_orientation(dimensions) if settings["orientation_mode"] == "auto"
+                        else settings["orientation_mode"]
+                    )
+                image["effective_dimensions"] = (
+                    image["oriented_dimensions"] if settings["auto_orient"]
+                    else image["stored_dimensions"]
+                )
+            return json.loads(json.dumps(list(self.images.values())))
+
+    def set_batch_destination(self, mode, folder=None):
+        if mode not in ("browser", "folder"):
+            raise ValueError("Destination mode must be browser or folder.")
+        if mode == "browser":
+            self.batch_destination = {"mode": "browser", "folder": None}
+            return copy.deepcopy(self.batch_destination)
+        folder = self.validate_folder(folder)
+        self.batch_destination = {"mode": "folder", "folder": str(folder)}
+        return copy.deepcopy(self.batch_destination)
+
+    def validate_folder(self, folder):
+        if not isinstance(folder, str) or not folder.strip():
+            raise ValueError("Choose a local destination folder.")
+        path = Path(folder).expanduser()
+        try:
+            path = path.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise ValueError("Destination folder does not exist.") from exc
+        if not path.is_dir():
+            raise ValueError("Destination must be a folder.")
+        if not os.access(path, os.W_OK):
+            raise ValueError("Destination folder is not writable.")
+        return path
+
+    def set_variant_destination(self, image_id, variant_id, destination):
+        if not isinstance(destination, dict):
+            raise ValueError("Invalid destination override.")
+        mode = destination.get("mode")
+        if mode not in (None, "browser", "folder", "batch"):
+            raise ValueError("Invalid destination mode.")
+        with self.lock:
+            image = self.images.get(image_id)
+            if image is None:
+                raise KeyError("Image not found.")
+            variant = self._variant(image, variant_id)
+            if mode in (None, "batch"):
+                variant["destination"] = None
+            elif mode == "browser":
+                variant["destination"] = {"mode": "browser", "folder": None}
+            else:
+                variant["destination"] = {
+                    "mode": "folder",
+                    "folder": str(self.validate_folder(destination.get("folder"))),
+                }
+            return json.loads(json.dumps(image))
+
+    def collision_report(self, policy="ask"):
+        if policy not in ("ask", "replace", "rename", "skip"):
+            raise ValueError("Invalid collision policy.")
+        names = set()
+        conflicts = []
+        for image in self.images.values():
+            for variant in image["variants"]:
+                filename = safe_pdf_filename(variant["filename"])
+                key = filename.lower()
+                destination = variant["destination"] or self.batch_destination
+                folder = Path(destination["folder"]) if destination["mode"] == "folder" else None
+                location = str(folder) if folder else "browser"
+                existing = False
+                if folder:
+                    existing = (folder / filename).exists()
+                location_key = (location.lower(), key)
+                duplicate = location_key in names
+                if duplicate:
+                    suggested = self._unique_filename(filename, names, location)
+                    conflicts.append({
+                        "image_id": image["id"], "variant_id": variant["id"],
+                        "filename": filename, "location": location,
+                        "kind": "batch", "suggested_filename": suggested,
+                    })
+                    names.add((location.lower(), suggested.lower()))
+                elif existing:
+                    suggested = self._unique_filename(filename, names, location)
+                    conflicts.append({
+                        "image_id": image["id"], "variant_id": variant["id"],
+                        "filename": filename, "location": location,
+                        "kind": "existing", "suggested_filename": suggested,
+                    })
+                    names.add((location.lower(), suggested.lower()))
+                names.add(location_key)
+        return {"policy": policy, "conflicts": conflicts}
+
+    def _unique_filename(self, filename, names, location):
+        stem = Path(filename).stem
+        suffix = 2
+        while True:
+            candidate = safe_pdf_filename(f"{stem}-{suffix}")
+            if (location.lower(), candidate.lower()) not in names:
+                return candidate
+            suffix += 1
+
+    def batch_destination_info(self):
+        return copy.deepcopy(self.batch_destination)
 
     def add_font(self, source, name):
         path = self.directory / (secrets.token_hex(16) + ".ttf")
@@ -447,6 +700,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json_response(200, self.server.session.list_fonts())
             return
+        if self.path == "/api/destination":
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            self.json_response(200, self.server.session.batch_destination_info())
+            return
+        if self.path == "/api/collisions":
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            policy = unquote(self.path.partition("?")[2].partition("=")[2]) if False else "ask"
+            self.json_response(200, self.server.session.collision_report(policy))
+            return
         match = re.fullmatch(r"/api/images/([0-9a-f]{32})/source", self.path)
         if match:
             if not self.authorized():
@@ -461,6 +727,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, data, image["media_type"])
             except OSError as exc:
                 self.json_response(500, {"error": f"Unable to read image: {exc}"})
+            return
+        self.json_response(404, {"error": "Not found."})
+
+    def do_DELETE(self):
+        if not self.authorized():
+            self.close_connection = True
+            self.json_response(403, {"error": "Unauthorized request."})
+            return
+        match = re.fullmatch(
+            r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})",
+            self.path,
+        )
+        if match:
+            try:
+                result = self.server.session.remove_variant(*match.groups())
+                self.json_response(200, result)
+            except KeyError as exc:
+                self.json_response(404, {"error": str(exc)})
+            except ValueError as exc:
+                self.json_response(400, {"error": str(exc)})
             return
         self.json_response(404, {"error": "Not found."})
 
@@ -507,6 +793,103 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError("Request ended unexpectedly.")
+            match = re.fullmatch(r"/api/images/([0-9a-f]{32})/variants", self.path)
+            if match:
+                data = json.loads(body) if body else {}
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid variant data.")
+                self.json_response(201, self.server.session.add_variant(
+                    match.group(1),
+                    name=data.get("name"),
+                    filename=data.get("filename"),
+                    source_variant_id=data.get("source_variant_id"),
+                ))
+                return
+            match = re.fullmatch(
+                r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})",
+                self.path,
+            )
+            if match:
+                image_id, variant_id = match.groups()
+                data = json.loads(body) if body else {}
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid variant data.")
+                if data.get("action") == "select":
+                    self.json_response(200, self.server.session.select_variant(image_id, variant_id))
+                elif data.get("action") == "duplicate":
+                    self.json_response(201, self.server.session.duplicate_variant(
+                        image_id, variant_id, data.get("name")
+                    ))
+                elif data.get("action") == "rename":
+                    self.json_response(200, self.server.session.rename_variant(
+                        image_id, variant_id, data.get("name"), data.get("filename")
+                    ))
+                else:
+                    raise ValueError("Invalid variant action.")
+                return
+            match = re.fullmatch(
+                r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/settings",
+                self.path,
+            )
+            if match:
+                image_id, variant_id = match.groups()
+                self.json_response(200, self.server.session.update_variant_settings(
+                    image_id, variant_id, json.loads(body)
+                ))
+                return
+            match = re.fullmatch(
+                r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/destination",
+                self.path,
+            )
+            if match:
+                image_id, variant_id = match.groups()
+                self.json_response(200, self.server.session.set_variant_destination(
+                    image_id, variant_id, json.loads(body)
+                ))
+                return
+            if self.path == "/api/apply-settings":
+                data = json.loads(body)
+                if not isinstance(data, dict) or "settings" not in data:
+                    raise ValueError("Invalid apply-settings request.")
+                self.json_response(200, self.server.session.apply_settings_to_all(data["settings"]))
+                return
+            if self.path == "/api/destination":
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid destination request.")
+                self.json_response(200, self.server.session.set_batch_destination(
+                    data.get("mode"), data.get("folder")
+                ))
+                return
+            if self.path == "/api/folders/choose":
+                folder = None
+                data = json.loads(body) if body else {}
+                if isinstance(data, dict):
+                    folder = data.get("folder")
+                if folder:
+                    chosen = folder
+                elif sys.platform == "darwin":
+                    result = subprocess.run([
+                        "osascript", "-e",
+                        'POSIX path of (choose folder with prompt "Choose PDF destination")',
+                    ], capture_output=True, text=True, timeout=30)
+                    if result.returncode:
+                        raise ValueError("Folder selection was canceled or unavailable.")
+                    chosen = result.stdout.strip()
+                elif shutil.which("zenity"):
+                    result = subprocess.run([
+                        "zenity", "--file-selection", "--directory",
+                        "--title=Choose PDF destination",
+                    ], capture_output=True, text=True, timeout=30)
+                    if result.returncode:
+                        raise ValueError("Folder selection was canceled or unavailable.")
+                    chosen = result.stdout.strip()
+                else:
+                    raise ValueError(
+                        "No native folder chooser is available. Enter an absolute local folder path."
+                    )
+                self.json_response(200, {"folder": str(self.server.session.validate_folder(chosen))})
+                return
             match = re.fullmatch(r"/api/images/([0-9a-f]{32})/orientation", self.path)
             if match:
                 data = json.loads(body)

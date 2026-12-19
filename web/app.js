@@ -12,8 +12,20 @@ const images = [];
 const thumbnails = new Map();
 let fonts = [];
 let selected = null;
+const selectedVariants = new Map();
 let dirty = false;
 let saving = false;
+
+function currentImage() {
+  return images.find((item) => item.id === selected) || null;
+}
+
+function currentVariant() {
+  const image = currentImage();
+  if (!image) return null;
+  const id = selectedVariants.get(image.id) || image.selected_variant || image.variant?.id;
+  return image.variants?.find((variant) => variant.id === id) || image.variant;
+}
 
 function message(text, info = false) {
   const entry = document.createElement("p");
@@ -69,7 +81,7 @@ function renderImages() {
     const name = document.createElement("strong");
     name.textContent = image.name;
     const detail = document.createElement("small");
-    detail.textContent = "Original variant · Not generated";
+    detail.textContent = `${image.variants?.length || 1} variant${(image.variants?.length || 1) === 1 ? "" : "s"} · Not generated`;
     text.append(name, detail);
     button.append(thumb, text);
     button.addEventListener("click", () => {
@@ -93,9 +105,24 @@ function render() {
   $("settings").hidden = !image;
   $("empty-settings").hidden = !!image;
   if (!image) return;
+  const variant = currentVariant();
+  if (!variant) return;
+  selectedVariants.set(image.id, variant.id);
+  image.selected_variant = variant.id;
+  image.variant = variant;
   $("selected-name").textContent = image.name;
   $("dimensions").textContent = `Effective image: ${image.effective_dimensions[0]} × ${image.effective_dimensions[1]} pixels`;
-  loadSettings(image.variant.settings);
+  const select = $("variant-select");
+  select.replaceChildren();
+  for (const item of image.variants || [variant]) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = `${item.name} · ${item.filename}`;
+    select.append(option);
+  }
+  select.value = variant.id;
+  loadSettings(variant.settings);
+  renderVariantFiles();
   const src = thumbnails.get(image.id);
   $("preview").hidden = !src;
   $("preview-fallback").hidden = !!src;
@@ -270,13 +297,14 @@ function readSettings() {
 async function saveSettings(event) {
   event.preventDefault();
   const image = images.find((item) => item.id === selected);
-  if (!image) return;
+  const variant = currentVariant();
+  if (!image || !variant) return;
   try {
     const settings = readSettings();
     saving = true;
     document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #file-picker")
       .forEach((control) => { control.disabled = true; });
-    const response = await request(`/api/images/${image.id}/settings`, {
+    const response = await request(`/api/images/${image.id}/variants/${variant.id}/settings`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings),
     });
     Object.assign(image, await response.json());
@@ -322,6 +350,175 @@ async function saveOrientation() {
     document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker')
       .forEach((control) => { control.disabled = false; });
     updateSettingsDisplay();
+  }
+}
+
+async function variantAction(action, extra = {}) {
+  const image = currentImage();
+  const variant = currentVariant();
+  if (!image || !variant) return;
+  const method = action === "remove" ? "DELETE" :
+    action === "duplicate" ? "POST" : "POST";
+  let path = `/api/images/${image.id}/variants/${variant.id}`;
+  if (action === "select") path += "";
+  let body = { action };
+  if (action === "rename") Object.assign(body, extra);
+  if (action === "duplicate") Object.assign(body, extra);
+  const response = await request(path, {
+    method,
+    headers: method === "DELETE" ? undefined : { "Content-Type": "application/json" },
+    body: method === "DELETE" ? undefined : JSON.stringify(body),
+  });
+  const updated = await response.json();
+  const index = images.findIndex((item) => item.id === image.id);
+  images[index] = updated;
+  selectedVariants.set(image.id, updated.selected_variant);
+  dirty = false;
+  render();
+  message(`Variant ${action}d.`, true);
+}
+
+async function addVariant() {
+  const image = currentImage();
+  if (!image) return;
+  const name = prompt("New variant name", `Variant ${image.variants.length + 1}`);
+  if (!name) return;
+  try {
+    const response = await request(`/api/images/${image.id}/variants`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const updated = await response.json();
+    const index = images.findIndex((item) => item.id === image.id);
+    images[index] = updated;
+    selectedVariants.set(image.id, updated.selected_variant);
+    dirty = false;
+    render();
+    message(`Added ${name}.`, true);
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+function renderVariantFiles() {
+  const container = $("variant-files");
+  container.replaceChildren();
+  for (const image of images) {
+    for (const variant of image.variants || [image.variant]) {
+      const row = document.createElement("div");
+      row.className = "variant-file-row";
+      const label = document.createElement("strong");
+      label.textContent = `${image.name} · ${variant.name}`;
+      const filename = document.createElement("input");
+      filename.type = "text";
+      filename.value = variant.filename;
+      filename.setAttribute("aria-label", `Filename for ${variant.name}`);
+      filename.addEventListener("change", async () => {
+        try {
+          const response = await request(`/api/images/${image.id}/variants/${variant.id}`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "rename", filename: filename.value }),
+          });
+          const updated = await response.json();
+          images[images.findIndex((item) => item.id === image.id)] = updated;
+          renderVariantFiles();
+          if (image.id === selected) render();
+          message("Filename updated.", true);
+        } catch (error) {
+          filename.value = variant.filename;
+          message(error.message);
+        }
+      });
+      const destination = document.createElement("select");
+      destination.setAttribute("aria-label", `Destination for ${variant.name}`);
+      const modes = [
+        ["batch", "Use batch destination"],
+        ["browser", "Browser download"],
+        ["folder", "Local folder override"],
+      ];
+      for (const [value, text] of modes) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        destination.append(option);
+      }
+      destination.value = variant.destination?.mode || "batch";
+      destination.addEventListener("change", async () => {
+        try {
+          const payload = { mode: destination.value };
+          if (destination.value === "folder") {
+            const folder = prompt("Local destination folder", $("folder-path").value || "");
+            if (!folder) { destination.value = variant.destination?.mode || "batch"; return; }
+            payload.folder = folder;
+          }
+          const response = await request(`/api/images/${image.id}/variants/${variant.id}/destination`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const updated = await response.json();
+          images[images.findIndex((item) => item.id === image.id)] = updated;
+          renderVariantFiles();
+          message("Variant destination updated.", true);
+        } catch (error) {
+          destination.value = variant.destination?.mode || "batch";
+          message(error.message);
+        }
+      });
+      row.append(label, filename, destination);
+      container.append(row);
+    }
+  }
+}
+
+async function setBatchDestination(mode, folder) {
+  const payload = { mode };
+  if (mode === "folder" && folder) payload.folder = folder;
+  const response = await request("/api/destination", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  $("folder-status").textContent = data.mode === "folder" ?
+    `Batch folder: ${data.folder}` : "Browser downloads are used.";
+  renderVariantFiles();
+  message("Batch destination updated.", true);
+}
+
+async function checkCollisions() {
+  try {
+    const report = await (await request("/api/collisions")).json();
+    if (!report.conflicts.length) {
+      $("collision-status").textContent = "No duplicate or existing filenames detected.";
+      return;
+    }
+    const choice = prompt(
+      `${report.conflicts.length} filename conflict(s) found. Enter replace, rename, or skip.`,
+      "rename",
+    );
+    if (!choice || !["replace", "rename", "skip"].includes(choice.trim().toLowerCase())) {
+      $("collision-status").textContent = "Conflicts remain unresolved.";
+      return;
+    }
+    const action = choice.trim().toLowerCase();
+    if (action === "rename") {
+      for (const conflict of report.conflicts) {
+        await request(`/api/images/${conflict.image_id}/variants/${conflict.variant_id}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "rename", filename: conflict.suggested_filename }),
+        }).then(async (response) => {
+          const updated = await response.json();
+          images[images.findIndex((item) => item.id === conflict.image_id)] = updated;
+        });
+      }
+      render();
+    }
+    $("collision-status").textContent = action === "rename" ?
+      "Conflicting filenames were given distinct names." :
+      action === "replace" ? "Replace was selected; existing files will only be replaced after confirmation in the final generation step." :
+        "Conflicting jobs will be skipped.";
+  } catch (error) {
+    $("collision-status").textContent = error.message;
   }
 }
 
@@ -377,6 +574,93 @@ $("settings-form").addEventListener("input", (event) => {
   updateSettingsDisplay();
 });
 $("font-file").addEventListener("change", uploadFont);
+$("variant-select").addEventListener("change", async (event) => {
+  const image = currentImage();
+  if (!image || dirty && !confirm("Discard unsaved settings for this variant?")) {
+    event.target.value = currentVariant()?.id || "";
+    return;
+  }
+  dirty = false;
+  selectedVariants.set(image.id, event.target.value);
+  try {
+    const response = await request(`/api/images/${image.id}/variants/${event.target.value}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "select" }),
+    });
+    const updated = await response.json();
+    images[images.findIndex((item) => item.id === image.id)] = updated;
+    render();
+  } catch (error) {
+    message(error.message);
+  }
+});
+$("add-variant").addEventListener("click", addVariant);
+$("duplicate-variant").addEventListener("click", async () => {
+  const name = prompt("Duplicate name", `${currentVariant()?.name || "Variant"} copy`);
+  if (name) await variantAction("duplicate", { name });
+});
+$("rename-variant").addEventListener("click", async () => {
+  const variant = currentVariant();
+  if (!variant) return;
+  const name = prompt("Variant name", variant.name);
+  if (!name) return;
+  const filename = prompt("PDF filename", variant.filename);
+  if (!filename) return;
+  await variantAction("rename", { name, filename });
+});
+$("remove-variant").addEventListener("click", async () => {
+  if (currentVariant() && confirm("Remove this variant?")) await variantAction("remove");
+});
+$("apply-all").addEventListener("click", async () => {
+  if (!confirm("Apply the saved settings to every variant of every image? Filenames and destinations will not change.")) return;
+  try {
+    const settings = readSettings();
+    const response = await request("/api/apply-settings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings }),
+    });
+    const result = await response.json();
+    result.forEach((image) => {
+      images[images.findIndex((item) => item.id === image.id)] = image;
+    });
+    dirty = false;
+    render();
+    message("Settings applied to all variants. Filenames and destinations were preserved.", true);
+  } catch (error) {
+    $("settings-error").textContent = error.message;
+    $("settings-error").hidden = false;
+  }
+});
+for (const radio of document.querySelectorAll('input[name="batch-destination"]')) {
+  radio.addEventListener("change", async () => {
+    $("folder-controls").hidden = radio.value !== "folder";
+    if (radio.value === "browser") await setBatchDestination("browser");
+  });
+}
+$("choose-folder").addEventListener("click", async () => {
+  try {
+    const manual = $("folder-path").value.trim();
+    const response = await request("/api/folders/choose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(manual ? { folder: manual } : {}),
+    });
+    const data = await response.json();
+    $("folder-path").value = data.folder;
+    await setBatchDestination("folder", data.folder);
+  } catch (error) {
+    message(error.message);
+  }
+});
+$("folder-path").addEventListener("change", async () => {
+  if (!$("folder-path").value.trim()) return;
+  try {
+    await setBatchDestination("folder", $("folder-path").value.trim());
+  } catch (error) {
+    message(error.message);
+  }
+});
+$("check-collisions").addEventListener("click", checkCollisions);
 window.addEventListener("beforeunload", (event) => {
   if (dirty) event.preventDefault();
 });
