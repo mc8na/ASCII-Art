@@ -4,6 +4,7 @@
 import argparse
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
@@ -926,6 +928,201 @@ class ConversionQueue:
                     self.process = None
 
 
+PREVIEW_RENDER_VERSION = "ascii-page-preview-v1"
+PREVIEW_MAX_EDGE = 480
+
+
+class PreviewQueue:
+    def __init__(self, session):
+        self.session = session
+        self.directory = session.directory / "previews"
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.worker = None
+        self.process = None
+        self.stop_requested = False
+
+    def _png_is_valid(self, path):
+        try:
+            with path.open("rb") as source:
+                header = source.read(24)
+            if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+                return False
+            width, height = struct.unpack(">II", header[16:24])
+            return 0 < width <= PREVIEW_MAX_EDGE and 0 < height <= PREVIEW_MAX_EDGE
+        except (OSError, struct.error):
+            return False
+
+    def cache_path(self, key):
+        return self.directory / f"{key}.png"
+
+    def key_for(self, image_id, variant_id):
+        image = self.session.get(image_id)
+        if image is None:
+            raise KeyError("Image not found.")
+        variant = next((item for item in image["variants"] if item["id"] == variant_id), None)
+        if variant is None:
+            raise KeyError("Variant not found.")
+        source = self.session.directory / f"{image_id}.image"
+        digest = hashlib.sha256()
+        with source.open("rb") as source_file:
+            for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        payload = {
+            "source_sha256": digest.hexdigest(),
+            "settings": variant["settings"],
+            "effective_orientation": variant["page_orientation"],
+            "render_version": PREVIEW_RENDER_VERSION,
+        }
+        key = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        return image, variant, key
+
+    def status(self, image_id, variant_id):
+        image, variant, key = self.key_for(image_id, variant_id)
+        path = self.cache_path(key)
+        if path.is_file() and self._png_is_valid(path):
+            return {"key": key, "status": "ready", "request_id": None, "error": ""}
+        with self.lock:
+            pending = self.pending.get(key)
+        if pending is not None:
+            return {"key": key, "status": pending["status"],
+                    "request_id": pending["request_id"], "error": pending["error"]}
+        return {"key": key, "status": "empty", "request_id": None, "error": ""}
+
+    def request(self, image_id, variant_id):
+        image, variant, key = self.key_for(image_id, variant_id)
+        path = self.cache_path(key)
+        if path.is_file() and self._png_is_valid(path):
+            return {"key": key, "status": "ready", "request_id": None, "error": ""}
+        with self.lock:
+            pending = self.pending.get(key)
+            if pending is not None:
+                if pending["status"] == "failed":
+                    del self.pending[key]
+                else:
+                    return {"key": key, "status": pending["status"],
+                            "request_id": pending["request_id"], "error": pending["error"]}
+            request_id = secrets.token_hex(16)
+            self.pending[key] = {"request_id": request_id, "status": "pending",
+                                 "error": "", "image_id": image_id, "variant_id": variant_id}
+            if self.worker is None or not self.worker.is_alive():
+                self.worker = threading.Thread(target=self._run, daemon=True)
+                self.worker.start()
+        return {"key": key, "status": "pending", "request_id": request_id, "error": ""}
+
+    def _set_result(self, key, status, error=""):
+        with self.lock:
+            pending = self.pending.get(key)
+            if pending is not None:
+                pending["status"] = status
+                pending["error"] = error
+
+    def _run(self):
+        while True:
+            next_key = None
+            with self.lock:
+                if self.stop_requested:
+                    return
+                for key, pending in self.pending.items():
+                    if pending["status"] == "pending":
+                        next_key = key
+                        break
+            if next_key is None:
+                return
+            self._convert(next_key)
+
+    def _convert(self, key):
+        with self.lock:
+            pending = self.pending.get(key)
+            if pending is None:
+                return
+            pending["status"] = "running"
+            image_id = pending["image_id"]
+            variant_id = pending["variant_id"]
+        image = self.session.get(image_id)
+        variant = next((item for item in image["variants"] if item["id"] == variant_id), None) if image else None
+        if variant is None:
+            self._set_result(key, "failed", "Image or variant no longer exists.")
+            return
+        work = Path(tempfile.mkdtemp(prefix="ascii-preview-", dir=self.session.directory))
+        pdf_path = work / "result.pdf"
+        text_path = work / "result.txt"
+        profile_path = work / "result.profile"
+        thumbnail_path = work / "thumbnail.png"
+        process = None
+        success_status = "failed"
+        result_error = ""
+        try:
+            settings = copy.deepcopy(variant["settings"])
+            settings["_effective_orientation"] = variant["page_orientation"]
+            command = settings_to_pdf_command(
+                settings,
+                self.session.directory / f"{image_id}.image",
+                pdf_path,
+                text_path,
+                profile_path,
+                Path(settings["converter"]),
+            )
+            process = subprocess.Popen(
+                command, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "TMPDIR": str(work)},
+            )
+            with self.lock:
+                self.process = process
+            stdout, stderr = process.communicate()
+            if process.returncode:
+                detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
+                raise ValueError(detail[-8000:])
+            if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+                raise ValueError("Converter finished without producing a PDF.")
+            try:
+                import pymupdf
+            except ImportError as exc:
+                raise ValueError("PyMuPDF is required to render the preview.") from exc
+            with pymupdf.open(str(pdf_path)) as document:
+                if document.page_count < 1:
+                    raise ValueError("Temporary PDF has no pages.")
+                page = document.load_page(0)
+                rect = page.rect
+                scale = min(1.0, PREVIEW_MAX_EDGE / max(rect.width, rect.height))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                if pix.width > PREVIEW_MAX_EDGE or pix.height > PREVIEW_MAX_EDGE:
+                    raise ValueError("Rendered preview exceeded the PNG size limit.")
+                pix.save(str(thumbnail_path))
+            if not self._png_is_valid(thumbnail_path):
+                raise ValueError("Preview renderer did not produce a valid bounded PNG.")
+            cache_path = self.cache_path(key)
+            os.replace(thumbnail_path, cache_path)
+            os.chmod(cache_path, 0o600)
+            success_status = "ready"
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result_error = str(exc)
+        finally:
+            text_path.unlink(missing_ok=True)
+            profile_path.unlink(missing_ok=True)
+            shutil.rmtree(work, ignore_errors=True)
+            with self.lock:
+                if self.process is process:
+                    self.process = None
+            self._set_result(key, success_status, result_error)
+
+    def shutdown(self):
+        with self.lock:
+            self.stop_requested = True
+            process = self.process
+            for pending in self.pending.values():
+                if pending["status"] in ("pending", "running"):
+                    pending["status"] = "failed"
+                    pending["error"] = "Preview generation canceled during session shutdown."
+        if process is not None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+
+
 class AppServer(ThreadingHTTPServer):
     daemon_threads = False
 
@@ -933,8 +1130,13 @@ class AppServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.session = session
         self.queue = ConversionQueue(session)
+        self.preview_queue = PreviewQueue(session)
         self.token = secrets.token_urlsafe(32)
         self.origin = f"http://127.0.0.1:{self.server_port}"
+
+    def server_close(self):
+        self.preview_queue.shutdown()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1007,6 +1209,46 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(403, {"error": "Unauthorized request."})
                 return
             self.json_response(200, self.server.session.batch_destination_info())
+            return
+        match = re.fullmatch(
+            r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/preview/status",
+            self.path,
+        )
+        if match:
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            try:
+                self.json_response(200, self.server.preview_queue.status(*match.groups()))
+            except KeyError as exc:
+                self.json_response(404, {"error": str(exc)})
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to inspect preview: {exc}"})
+            return
+        match = re.fullmatch(
+            r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/preview/([0-9a-f]{64})\.png",
+            self.path,
+        )
+        if match:
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            image_id, variant_id, key = match.groups()
+            try:
+                _image, _variant, current_key = self.server.preview_queue.key_for(image_id, variant_id)
+                if key != current_key:
+                    self.json_response(409, {"error": "Preview is stale for the current saved settings."})
+                    return
+                path = self.server.preview_queue.cache_path(key)
+                if not path.is_file() or not self.server.preview_queue._png_is_valid(path):
+                    self.json_response(404, {"error": "Preview PNG is not available."})
+                    return
+                body = path.read_bytes()
+                self.respond(200, body, "image/png")
+            except KeyError as exc:
+                self.json_response(404, {"error": str(exc)})
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to read preview: {exc}"})
             return
         if self.path == "/api/collisions":
             if not self.authorized():
@@ -1202,6 +1444,19 @@ class Handler(BaseHTTPRequestHandler):
                     ))
                 else:
                     raise ValueError("Invalid variant action.")
+                return
+            match = re.fullmatch(
+                r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/preview",
+                self.path,
+            )
+            if match:
+                image_id, variant_id = match.groups()
+                try:
+                    self.json_response(202, self.server.preview_queue.request(image_id, variant_id))
+                except KeyError as exc:
+                    self.json_response(404, {"error": str(exc)})
+                except OSError as exc:
+                    self.json_response(500, {"error": f"Unable to inspect preview: {exc}"})
                 return
             match = re.fullmatch(
                 r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/settings",

@@ -59,8 +59,27 @@
               <button id="remove-variant" class="secondary danger" type="button">Remove</button>
             </div>
           </div>
-          <div class="preview"><img id="preview" alt=""><span id="preview-fallback" hidden>Preview unavailable for P6 PPM</span></div>
-          <p class="muted">Preview orientation depends on browser support; dimensions below control conversion.</p>
+          <section class="image-preview-section" aria-label="Source and ASCII page preview">
+            <div class="image-preview-heading">
+              <h3>Image setup preview</h3>
+              <span id="ascii-preview-status" class="ascii-preview-status" role="status" aria-live="polite">No preview yet</span>
+            </div>
+            <div class="image-preview-grid">
+              <div class="original-preview">
+                <h4>Original</h4>
+                <div class="preview"><img id="preview" alt=""><span id="preview-fallback" hidden>Preview unavailable for P6 PPM</span></div>
+              </div>
+              <div class="ascii-preview-section">
+                <h4>Preview</h4>
+                <div id="ascii-preview" class="ascii-preview-state">
+                  <img id="ascii-preview-image" alt="Saved ASCII page preview" hidden>
+                  <span id="ascii-preview-empty">Save settings to generate a page preview.</span>
+                  <button id="ascii-preview-retry" class="secondary" type="button" hidden>Retry</button>
+                </div>
+              </div>
+            </div>
+            <p class="muted">Original orientation depends on browser support; dimensions below control conversion.</p>
+          </section>
           <h3 id="selected-name"></h3>
           <p id="dimensions" class="muted"></p>
           <form id="settings-form" novalidate>

@@ -15,6 +15,10 @@ let selected = null;
 const selectedVariants = new Map();
 const savedSettings = new Map();
 const orientationSaved = new Set();
+const asciiPreviewStates = new Map();
+const asciiPreviewObjectUrls = new Map();
+const asciiPreviewFirstSelections = new Set();
+let asciiPreviewSequence = 0;
 let saving = false;
 let orientationSaving = false;
 let activeSettingsTab = "appearance";
@@ -99,6 +103,164 @@ function hasUnsavedChanges() {
   return !!saved && JSON.stringify(formSettingsForComparison()) !== JSON.stringify(saved);
 }
 
+function previewSettingsKey(settings) {
+  return JSON.stringify(canonicalSettings(settings));
+}
+
+function showAsciiPreviewState(status, message = "") {
+  const image = $("ascii-preview-image");
+  const empty = $("ascii-preview-empty");
+  const retry = $("ascii-preview-retry");
+  const label = $("ascii-preview-status");
+  const unsaved = hasUnsavedChanges();
+  retry.hidden = status !== "failed";
+  if (status === "ready") {
+    image.hidden = false;
+    empty.hidden = true;
+    label.textContent = unsaved ? "Ready — unsaved changes not reflected" : "Ready";
+  } else if (status === "pending" || status === "running") {
+    if (!image.src || image.hidden) {
+      image.hidden = true;
+      empty.hidden = false;
+      empty.textContent = "Generating saved ASCII page preview…";
+    } else {
+      empty.hidden = true;
+      image.hidden = false;
+    }
+    label.textContent = unsaved ? "Pending — unsaved changes not reflected" : "Pending";
+  } else if (status === "failed") {
+    image.hidden = true;
+    empty.hidden = false;
+    empty.textContent = message || "Preview generation failed.";
+    label.textContent = "Error";
+  } else {
+    image.hidden = true;
+    empty.hidden = false;
+    empty.textContent = unsaved ?
+      "No saved preview yet. Unsaved changes are not reflected." :
+      "Save settings to generate a page preview.";
+    label.textContent = "No preview yet";
+  }
+}
+
+async function loadAsciiPreviewImage(image, variant, key, sequence) {
+  if (sequence !== asciiPreviewSequence) return;
+  if (currentImage()?.id !== image.id || currentVariant()?.id !== variant.id) return;
+  const response = await request(`/api/images/${image.id}/variants/${variant.id}/preview/${key}.png`);
+  if (sequence !== asciiPreviewSequence) return;
+  if (currentImage()?.id !== image.id || currentVariant()?.id !== variant.id) return;
+  const oldUrl = asciiPreviewObjectUrls.get(key);
+  if (oldUrl) URL.revokeObjectURL(oldUrl);
+  const url = URL.createObjectURL(await response.blob());
+  asciiPreviewObjectUrls.set(key, url);
+  const state = asciiPreviewStates.get(variant.id);
+  asciiPreviewStates.set(variant.id, { ...(state || {}), settingsKey: previewSettingsKey(variant.settings), key, status: "ready", url });
+  $("ascii-preview-image").src = url;
+  showAsciiPreviewState("ready");
+}
+
+async function refreshAsciiPreviewStatus(image, variant, sequence) {
+  try {
+    const response = await request(`/api/images/${image.id}/variants/${variant.id}/preview/status`);
+    const data = await response.json();
+    if (sequence !== asciiPreviewSequence) return;
+    if (currentImage()?.id !== image.id || currentVariant()?.id !== variant.id) return;
+    if (previewSettingsKey(savedSettings.get(variant.id) || variant.settings) !== previewSettingsKey(variant.settings)) return;
+    if (data.status === "ready") {
+      await loadAsciiPreviewImage(image, variant, data.key, sequence);
+    } else if (data.status === "pending" || data.status === "running") {
+      asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: data.status });
+      showAsciiPreviewState(data.status);
+      setTimeout(() => refreshAsciiPreviewStatus(image, variant, sequence), 900);
+    } else if (data.status === "failed") {
+      asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: "failed", error: data.error });
+      showAsciiPreviewState("failed", data.error);
+    } else {
+      asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: "empty" });
+      showAsciiPreviewState("empty");
+    }
+  } catch (error) {
+    if (sequence !== asciiPreviewSequence) return;
+    if (currentImage()?.id === image.id && currentVariant()?.id === variant.id) {
+      showAsciiPreviewState("failed", error.message);
+    }
+  }
+}
+
+async function requestAsciiPreview(image, variant) {
+  const sequence = ++asciiPreviewSequence;
+  const settingsKey = previewSettingsKey(variant.settings);
+  asciiPreviewStates.set(variant.id, { settingsKey, status: "pending" });
+  showAsciiPreviewState("pending");
+  try {
+    const response = await request(`/api/images/${image.id}/variants/${variant.id}/preview`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    const data = await response.json();
+    if (sequence !== asciiPreviewSequence) return;
+    if (currentImage()?.id !== image.id || currentVariant()?.id !== variant.id) return;
+    if (data.status === "ready") {
+      await loadAsciiPreviewImage(image, variant, data.key, sequence);
+    } else if (data.status === "failed") {
+      asciiPreviewStates.set(variant.id, { settingsKey, key: data.key, status: "failed", error: data.error });
+      showAsciiPreviewState("failed", data.error);
+    } else {
+      asciiPreviewStates.set(variant.id, { settingsKey, key: data.key, status: data.status });
+      showAsciiPreviewState(data.status);
+      setTimeout(() => refreshAsciiPreviewStatus(image, variant, sequence), 900);
+    }
+  } catch (error) {
+    if (sequence !== asciiPreviewSequence) return;
+    if (currentImage()?.id === image.id && currentVariant()?.id === variant.id) {
+      asciiPreviewStates.set(variant.id, { settingsKey, status: "failed", error: error.message });
+      showAsciiPreviewState("failed", error.message);
+    }
+  }
+}
+
+function renderAsciiPreview(image, variant) {
+  const sequence = ++asciiPreviewSequence;
+  const settingsKey = previewSettingsKey(savedSettings.get(variant.id) || variant.settings);
+  const state = asciiPreviewStates.get(variant.id);
+  if (state && state.settingsKey === settingsKey) {
+    if (state.status === "ready" && state.url) {
+      $("ascii-preview-image").src = state.url;
+      showAsciiPreviewState("ready");
+    } else if (state.status === "pending" || state.status === "running") {
+      showAsciiPreviewState(state.status);
+    } else if (state.status === "failed") {
+      showAsciiPreviewState("failed", state.error);
+    } else {
+      showAsciiPreviewState("empty");
+    }
+  } else {
+    $("ascii-preview-image").removeAttribute("src");
+    showAsciiPreviewState("empty");
+  }
+  refreshAsciiPreviewStatus(image, variant, sequence);
+}
+
+async function ensureFirstAsciiPreview(image, variant) {
+  if (asciiPreviewFirstSelections.has(image.id)) return;
+  asciiPreviewFirstSelections.add(image.id);
+  await requestAsciiPreview(image, variant);
+}
+
+function updateAsciiPreviewUnsavedIndicator() {
+  const variant = currentVariant();
+  if (!variant) return;
+  const state = asciiPreviewStates.get(variant.id);
+  if (state?.status === "ready" && state.url) {
+    showAsciiPreviewState("ready");
+  } else if (state?.status === "pending" || state?.status === "running") {
+    showAsciiPreviewState(state.status);
+  } else if (state?.status === "failed") {
+    showAsciiPreviewState("failed", state.error);
+  } else {
+    showAsciiPreviewState("empty");
+  }
+}
+
 function updateSettingsState() {
   const dirty = hasUnsavedChanges();
   const status = saving || orientationSaving ? "Saving…" :
@@ -106,6 +268,7 @@ function updateSettingsState() {
       orientationSaved.has(currentVariant()?.id) ? "Orientation saved for this variant" : "No unsaved changes";
   $("settings-status").textContent = status;
   $("save-settings").disabled = !currentVariant() || !dirty || saving || orientationSaving;
+  updateAsciiPreviewUnsavedIndicator();
 }
 
 function notificationText(entry) {
@@ -446,6 +609,8 @@ function render(options = {}) {
     $("preview").removeAttribute("src");
     $("preview").alt = "";
   }
+  renderAsciiPreview(image, variant);
+  ensureFirstAsciiPreview(image, variant);
 }
 
 async function addFiles(files) {
@@ -708,6 +873,7 @@ async function saveSettings(event) {
     savedSettings.set(variant.id, canonicalSettings(savedVariant.settings));
     orientationSaved.delete(variant.id);
     render();
+    requestAsciiPreview(image, savedVariant);
   } catch (error) {
     presentSettingsError(error);
   } finally {
@@ -742,6 +908,8 @@ async function saveOrientation() {
     const savedVariant = image.variants?.find((item) => item.id === variant.id) || image.variant;
     savedSettings.set(variant.id, canonicalSettings(savedVariant.settings));
     orientationSaved.add(variant.id);
+    render();
+    requestAsciiPreview(image, savedVariant);
     const thumb = document.querySelector(`.image-item[data-image-id="${image.id}"] img`);
     if (thumb) thumb.classList.toggle("unoriented", !image.variant.auto_orient);
   } catch (error) {
@@ -1008,6 +1176,11 @@ $("settings-form").addEventListener("change", (event) => {
   else updateSettingsState();
 });
 $("font-file").addEventListener("change", uploadFont);
+$("ascii-preview-retry").addEventListener("click", () => {
+  const image = currentImage();
+  const variant = currentVariant();
+  if (image && variant) requestAsciiPreview(image, savedSettings.get(variant.id) ? variant : variant);
+});
 $("variant-select").addEventListener("change", async (event) => {
   const image = currentImage();
   if (!image || hasUnsavedChanges() && !confirm("Discard unsaved settings for this variant?")) {

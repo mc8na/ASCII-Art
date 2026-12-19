@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import zlib
 
 import local_app
@@ -96,6 +97,126 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("max-height", css)
         self.assertIn("overflow-y: auto", css)
         self.assertGreaterEqual(backend.count('{"canceled": True}'), 2)
+
+    def test_preview_cache_keys_distinguish_settings_and_reuse_identical_variants(self):
+        image = self.add(png(3, 2), "preview.png")
+        variant = image["variant"]
+        original_image, original_variant, original_key = self.images.preview_queue.key_for(
+            image["id"], variant["id"]
+        ) if hasattr(self.images, "preview_queue") else (None, None, None)
+        # The preview queue belongs to AppServer; this assertion also verifies
+        # that identical variant settings produce one cache key.
+        preview = local_app.PreviewQueue(self.images)
+        _image, _variant, original_key = preview.key_for(image["id"], variant["id"])
+        changed = variant["settings"].copy()
+        changed["invert"] = True
+        updated = self.images.update_variant_settings(image["id"], variant["id"], changed)
+        updated_variant = updated["variant"]
+        _image, _variant, changed_key = preview.key_for(image["id"], updated_variant["id"])
+        self.assertNotEqual(original_key, changed_key)
+
+        duplicate = self.images.add_variant(image["id"], "Identical")
+        duplicated_variant = duplicate["selected_variant"]
+        duplicated = next(item for item in duplicate["variants"] if item["id"] == duplicated_variant)
+        _image, _variant, duplicate_key = preview.key_for(image["id"], duplicated_variant)
+        self.assertEqual(changed_key, duplicate_key)
+
+    def test_preview_http_status_authorization_and_invalid_ids(self):
+        image = self.add(png(3, 2), "preview.png")
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+
+        def request(method, path, body=None, headers=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            data = response.read()
+            status = response.status
+            connection.close()
+            return status, data
+
+        variant_id = image["variant"]["id"]
+        status, _ = request("GET", f"/api/images/{image['id']}/variants/{variant_id}/preview/status")
+        self.assertEqual(status, 403)
+        status, data = request("GET", f"/api/images/{image['id']}/variants/{variant_id}/preview/status", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["status"], "empty")
+        status, _ = request("POST", "/api/images/" + "0" * 32 + f"/variants/{variant_id}/preview", b"{}", auth)
+        self.assertEqual(status, 404)
+        status, _ = request("POST", f"/api/images/{image['id']}/variants/{'0' * 32}/preview", b"{}", auth)
+        self.assertEqual(status, 404)
+
+    def test_preview_failure_is_bounded_and_does_not_change_saved_settings(self):
+        image = self.add(png(3, 2), "preview.png")
+        preview = local_app.PreviewQueue(self.images)
+        variant_id = image["variant"]["id"]
+        settings = self.images.get(image["id"])["variant"]["settings"]
+        with mock.patch.object(local_app.subprocess, "Popen", side_effect=OSError("preview converter unavailable")):
+            result = preview.request(image["id"], variant_id)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                status = preview.status(image["id"], variant_id)
+                if status["status"] == "failed":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(status["status"], "failed")
+            self.assertIn("preview converter unavailable", status["error"])
+        self.assertEqual(self.images.get(image["id"])["variant"]["settings"], settings)
+        before = set(self.session.path.iterdir())
+        time.sleep(0.05)
+        work_dirs = [path for path in before if path.name.startswith("ascii-preview-")]
+        self.assertEqual(work_dirs, [])
+
+    def test_preview_real_png_is_bounded_and_temp_files_are_cleaned(self):
+        if not self.images.fonts:
+            self.skipTest("No compatible font available")
+        image = self.add(png(20, 12), "preview.png")
+        preview = local_app.PreviewQueue(self.images)
+        variant_id = image["variant"]["id"]
+        result = preview.request(image["id"], variant_id)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            status = preview.status(image["id"], variant_id)
+            if status["status"] in ("ready", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(status["status"], "ready", status["error"])
+        path = preview.cache_path(status["key"])
+        data = path.read_bytes()
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        width, height = struct.unpack(">II", data[16:24])
+        self.assertLessEqual(max(width, height), 480)
+        self.assertTrue(path.is_relative_to(self.session.path))
+        leftovers = [path.name for path in self.session.path.iterdir() if path.name.startswith("ascii-preview-")]
+        self.assertEqual(leftovers, [])
+
+    def test_frontend_preview_contract_is_save_only_and_variant_cached(self):
+        app = (ROOT / "web/app.js").read_text()
+        html = (ROOT / "web/index.html").read_text()
+        css = (ROOT / "web/style.css").read_text()
+        self.assertIn("ensureFirstAsciiPreview(image, variant)", app)
+        self.assertIn("asciiPreviewFirstSelections.has(image.id)", app)
+        self.assertIn("renderAsciiPreview(image, variant)", app)
+        self.assertIn("requestAsciiPreview(image, savedVariant)", app)
+        self.assertIn("/preview/status", app)
+        self.assertIn("method: \"POST\"", app)
+        self.assertIn("sequence !== asciiPreviewSequence", app)
+        self.assertIn("Unsaved changes are not reflected", app)
+        self.assertIn("ascii-preview-retry", app)
+        self.assertIn("ascii-preview-retry", html)
+        self.assertIn("ascii-preview-image", html)
+        self.assertIn("<h4>Original</h4>", html)
+        self.assertIn("<h4>Preview</h4>", html)
+        self.assertIn("Completed PDF preview", html)
+        self.assertIn("No preview yet", html)
+        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", css)
+        self.assertIn(".image-preview-grid { grid-template-columns: 1fr; }", css)
 
     def test_formats_are_detected_by_content_and_fully_decoded(self):
         jpeg = Path(self.temp.name) / "input.jpg"

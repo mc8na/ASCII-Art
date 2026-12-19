@@ -90,6 +90,13 @@ local monospaced TrueType fonts are listed, and another
 .ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
 the private session. If no compatible font is found, select one explicitly.
 The layout illustration is proportional and is not a preview of the artwork.
+After settings or orientation saves successfully, the app generates a private,
+bounded PNG preview of the generated first page, including page size and margins.
+The first selected variant requests an initial preview, and Original and Preview
+appear side by side when space allows, stacking on narrow screens. Preview work
+is separate from PDF generation and cached by source and saved settings; unsaved
+edits and later variant selection do not start conversion. Failed previews can
+be retried without affecting saved settings or PDF generation.
 Variants can be added, duplicated, renamed, and removed. Batch and
 per-variant destinations are available for browser downloads or a local folder.
 Filename conflicts are detected within a batch and against existing local PDFs.
