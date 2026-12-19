@@ -56,6 +56,9 @@ typedef struct {
     bool colorManaged;
     unsigned int orientation;
     size_t sourceWidth, sourceHeight;
+    const char *thumbnailPath;
+    size_t thumbnailMaxEdge;
+    bool thumbnailWritten;
 } Image;
 
 typedef struct {
@@ -562,6 +565,124 @@ static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensions
 static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 
+typedef struct {
+    png_structp png;
+    png_infop info;
+    unsigned char *row;
+} ThumbnailPNGState;
+
+static bool writeHEIFThumbnail(const char *filename, const Image *img,
+                               const uint8_t *pixels, size_t stride,
+                               bool premultiplied, ColorTransform *color)
+{
+    size_t width = img->width, height = img->height;
+    if (width > img->thumbnailMaxEdge || height > img->thumbnailMaxEdge) {
+        if (width >= height) {
+            height = (size_t)((long double)height * img->thumbnailMaxEdge / width + 0.5L);
+            width = img->thumbnailMaxEdge;
+        } else {
+            width = (size_t)((long double)width * img->thumbnailMaxEdge / height + 0.5L);
+            height = img->thumbnailMaxEdge;
+        }
+        if (!width)
+            width = 1;
+        if (!height)
+            height = 1;
+    }
+    ThumbnailPNGState *state = calloc(1, sizeof(*state));
+    if (!state) {
+        fprintf(stderr, "Unable to allocate thumbnail encoder\n");
+        return false;
+    }
+    FILE *output = fopen(filename, "wb");
+    if (!output) {
+        fprintf(stderr, "Unable to create thumbnail: %s\n", strerror(errno));
+        free(state);
+        return false;
+    }
+    state->png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!state->png)
+        goto failed;
+    if (setjmp(png_jmpbuf(state->png)))
+        goto failed;
+    state->info = png_create_info_struct(state->png);
+    if (!state->info)
+        png_error(state->png, "Unable to allocate thumbnail metadata");
+    state->row = malloc(width * 3);
+    if (!state->row) {
+        fprintf(stderr, "Unable to allocate thumbnail row\n");
+        goto failed;
+    }
+    png_init_io(state->png, output);
+    png_set_compression_level(state->png, 6);
+    png_set_IHDR(state->png, state->info, (png_uint_32)width, (png_uint_32)height,
+                 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(state->png, state->info);
+    for (size_t y = 0; y < height; ++y) {
+        size_t orientedY = (size_t)(((long double)y + 0.5L) * img->height / height);
+        for (size_t x = 0; x < width; ++x) {
+            size_t orientedX = (size_t)(((long double)x + 0.5L) * img->width / width);
+            size_t sourceX = orientedX, sourceY = orientedY;
+            if (img->autoOrient) {
+                switch (img->orientation) {
+                case 2: sourceX = img->sourceWidth - 1 - orientedX; break;
+                case 3:
+                    sourceX = img->sourceWidth - 1 - orientedX;
+                    sourceY = img->sourceHeight - 1 - orientedY;
+                    break;
+                case 4: sourceY = img->sourceHeight - 1 - orientedY; break;
+                case 5: sourceX = orientedY; sourceY = orientedX; break;
+                case 6:
+                    sourceX = orientedY;
+                    sourceY = img->sourceHeight - 1 - orientedX;
+                    break;
+                case 7:
+                    sourceX = img->sourceWidth - 1 - orientedY;
+                    sourceY = img->sourceHeight - 1 - orientedX;
+                    break;
+                case 8:
+                    sourceX = img->sourceWidth - 1 - orientedY;
+                    sourceY = orientedX;
+                    break;
+                default: break;
+                }
+            }
+            const uint8_t *pixel = pixels + sourceY * stride + sourceX * 4;
+            uint32_t alpha = pixel[3], rgb[3] = {pixel[0], pixel[1], pixel[2]};
+            if (premultiplied && alpha) {
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    rgb[channel] = (rgb[channel] * 255u + alpha / 2u) / alpha;
+                    if (rgb[channel] > 255)
+                        rgb[channel] = 255;
+                }
+            }
+            transformPixel8(color, rgb);
+            for (size_t channel = 0; channel < 3; ++channel)
+                state->row[x * 3 + channel] = (unsigned char)(
+                    (rgb[channel] * alpha + 255u * (255u - alpha) + 127u) / 255u);
+        }
+        png_write_row(state->png, state->row);
+    }
+    png_write_end(state->png, state->info);
+    free(state->row);
+    png_destroy_write_struct(&state->png, &state->info);
+    free(state);
+    if (fclose(output) != 0) {
+        fprintf(stderr, "Unable to finish thumbnail: %s\n", strerror(errno));
+        return false;
+    }
+    return true;
+
+failed:
+    free(state->row);
+    if (state->png)
+        png_destroy_write_struct(&state->png, &state->info);
+    free(state);
+    fclose(output);
+    return false;
+}
+
 static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
 {
     static const struct { int first; Decoder decode; } decoders[] = {
@@ -590,6 +711,10 @@ static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
 decoded:
     if (!success)
         goto done;
+    if (img->thumbnailPath) {
+        success = img->thumbnailWritten;
+        goto done;
+    }
     if (dimensionsOnly) {
         success = validImageDimensions(img);
         goto done;
@@ -1441,6 +1566,18 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
         fprintf(stderr, "Invalid decoded HEIF image dimensions\n");
         goto cleanup;
     }
+    if (img->thumbnailPath) {
+        if (img->width * img->height > 50000000u) {
+            fprintf(stderr, "HEIF image exceeds the thumbnail pixel limit\n");
+            goto cleanup;
+        }
+        img->thumbnailWritten = writeHEIFThumbnail(img->thumbnailPath, img, pixels,
+                                                    stride,
+                                                    heif_image_is_premultiplied_alpha(decoded),
+                                                    &color);
+        success = img->thumbnailWritten;
+        goto cleanup;
+    }
     if (!startImage(img))
         goto cleanup;
     bool premultiplied = heif_image_is_premultiplied_alpha(decoded);
@@ -2116,6 +2253,28 @@ static bool parsePositiveMetric(const char *text, long double *value)
 
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && strcmp(argv[1], "--thumbnail") == 0) {
+        Image img = {0};
+        if (argc < 5 || !parsePositiveSize(argv[4], &img.thumbnailMaxEdge) ||
+            img.thumbnailMaxEdge > 512) {
+            fprintf(stderr, "Usage: %s --thumbnail <input_heif> <output_png> MAX_EDGE "
+                            "[--auto-orient] [--color-managed]\n", argv[0]);
+            return 1;
+        }
+        img.thumbnailPath = argv[3];
+        for (int i = 5; i < argc; ++i) {
+            if (strcmp(argv[i], "--auto-orient") == 0 && !img.autoOrient)
+                img.autoOrient = true;
+            else if (strcmp(argv[i], "--color-managed") == 0 && !img.colorManaged)
+                img.colorManaged = true;
+            else {
+                fprintf(stderr, "Invalid thumbnail option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        bool success = readImage(argv[2], &img, false);
+        return success ? 0 : 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "--grid-dimensions") == 0) {
         size_t width, height, block, columns, rows;
         long double advance, leading;

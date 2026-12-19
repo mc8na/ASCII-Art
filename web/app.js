@@ -10,6 +10,7 @@ if (token) {
 }
 const images = [];
 const thumbnails = new Map();
+const thumbnailModes = new Map();
 let fonts = [];
 let selected = null;
 const selectedVariants = new Map();
@@ -506,9 +507,30 @@ async function request(path, options = {}) {
 }
 
 async function loadThumbnail(image) {
-  if (["image/x-portable-pixmap", "image/heif"].includes(image.media_type)) return;
-  const response = await request(`/api/images/${image.id}/source`);
-  thumbnails.set(image.id, URL.createObjectURL(await response.blob()));
+  if (image.media_type === "image/x-portable-pixmap") return;
+  const settings = image.variant?.settings || {};
+  const autoOrient = Boolean(settings.auto_orient && !settings.use_stored_orientation);
+  const colorManaged = Boolean(settings.color_managed && !settings.retry_without_color_profile);
+  const isHeif = image.media_type === "image/heif";
+  const mode = isHeif ? `${autoOrient}:${colorManaged}` : "source";
+  if (thumbnailModes.get(image.id) === mode) return;
+  thumbnailModes.set(image.id, mode);
+  const query = isHeif ? `?auto_orient=${Number(autoOrient)}` : "";
+  try {
+    const response = await request(`/api/images/${image.id}/source${query}`);
+    const objectUrl = URL.createObjectURL(await response.blob());
+    if (thumbnailModes.get(image.id) !== mode) {
+      URL.revokeObjectURL(objectUrl);
+      return;
+    }
+    const previous = thumbnails.get(image.id);
+    if (previous) URL.revokeObjectURL(previous);
+    thumbnails.set(image.id, objectUrl);
+    if (selected === image.id) render();
+  } catch (error) {
+    if (thumbnailModes.get(image.id) === mode) thumbnailModes.delete(image.id);
+    throw error;
+  }
 }
 
 function renderImages() {
@@ -539,8 +561,7 @@ function renderImages() {
       thumb.alt = "";
       thumb.classList.toggle("unoriented", !image.variant.auto_orient);
     } else {
-      thumb.textContent = image.media_type === "image/x-portable-pixmap" ? "PPM" :
-        image.media_type === "image/heif" ? "HEIF" : "No preview";
+      thumb.textContent = image.media_type === "image/x-portable-pixmap" ? "PPM" : "No preview";
       thumb.setAttribute("aria-hidden", "true");
     }
     const text = document.createElement("span");
@@ -587,6 +608,9 @@ function render(options = {}) {
   selectedVariants.set(image.id, variant.id);
   image.selected_variant = variant.id;
   image.variant = variant;
+  void loadThumbnail(image).catch((error) => {
+    if (selected === image.id) message(`${image.name}: thumbnail unavailable: ${error.message}`);
+  });
   $("selected-name").textContent = image.name;
   $("dimensions").textContent = `Effective image: ${image.effective_dimensions[0]} × ${image.effective_dimensions[1]} pixels`;
   const select = $("variant-select");
@@ -605,8 +629,7 @@ function render(options = {}) {
   $("preview").hidden = !src;
   $("preview-fallback").hidden = !!src;
   $("preview-fallback").textContent = image.media_type === "image/x-portable-pixmap" ?
-    "Preview unavailable for P6 PPM" : image.media_type === "image/heif" ?
-      "Source thumbnail unavailable for HEIC/HEIF" : "Preview unavailable";
+    "Preview unavailable for P6 PPM" : "Preview unavailable";
   if (src) {
     $("preview").src = src;
     $("preview").alt = `Preview of ${image.name}`;

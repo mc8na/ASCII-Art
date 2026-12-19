@@ -38,6 +38,12 @@ def png(width, height, orientation=None):
             chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
 
 
+def png_dimensions(data):
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise ValueError("Invalid PNG")
+    return struct.unpack(">II", data[16:24])
+
+
 class LocalAppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -135,6 +141,86 @@ class LocalAppTests(unittest.TestCase):
         mutated[primary + 8:primary + 10] = b"\x00\x00"
         with self.assertRaises(ValueError):
             self.add(mutated, "missing-primary.heic")
+
+    def test_heif_source_thumbnail_primary_cache_auth_and_limits(self):
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+
+        def request(method, path, body=b"", headers=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            result = response.status, response.getheaders(), response.read()
+            connection.close()
+            return result
+
+        fixtures = ROOT / "tests/fixtures/heif"
+        ids = {}
+        for name in ("collection.heic", "sequence.heic"):
+            status, _headers, body = request(
+                "POST", "/api/images", (fixtures / name).read_bytes(),
+                {**auth, "X-File-Name": name},
+            )
+            self.assertEqual(status, 201, body.decode("utf-8", errors="replace"))
+            ids[name] = json.loads(body)["id"]
+
+        unauthorized, _headers, _body = request(
+            "GET", f"/api/images/{ids['collection.heic']}/source"
+        )
+        self.assertEqual(unauthorized, 403)
+
+        responses = {}
+        for name in ("collection.heic", "sequence.heic"):
+            status, headers, body = request(
+                "GET", f"/api/images/{ids[name]}/source?auto_orient=1", headers=auth,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(dict(headers).get("Content-Type"), "image/png")
+            self.assertLessEqual(len(body), local_app.SOURCE_THUMBNAIL_MAX_BYTES)
+            self.assertLessEqual(max(png_dimensions(body)), local_app.SOURCE_THUMBNAIL_MAX_EDGE)
+            responses[name] = body
+        self.assertEqual(png_dimensions(responses["collection.heic"]), (4, 2))
+        self.assertEqual(responses["collection.heic"], responses["sequence.heic"])
+
+        collection_cache = next(local_app.Path(self.session.path / "source-thumbnails").glob(
+            f"{ids['collection.heic']}-*.png"))
+        cache_before = collection_cache.stat()
+        status, _headers, repeated = request(
+            "GET", f"/api/images/{ids['collection.heic']}/source?auto_orient=1", headers=auth,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(repeated, responses["collection.heic"])
+        self.assertEqual(collection_cache.stat().st_ino, cache_before.st_ino)
+
+        status, _headers, stored = request(
+            "GET", f"/api/images/{ids['collection.heic']}/source?auto_orient=0", headers=auth,
+        )
+        self.assertEqual(status, 200)
+        self.assertLessEqual(max(png_dimensions(stored)), local_app.SOURCE_THUMBNAIL_MAX_EDGE)
+        self.assertNotEqual(stored, responses["collection.heic"])
+
+        status, _headers, body = request(
+            "POST", "/api/images", (fixtures / "collection.heic").read_bytes(),
+            {**auth, "X-File-Name": "malformed.heic"},
+        )
+        self.assertEqual(status, 201)
+        malformed_id = json.loads(body)["id"]
+        malformed = bytearray((fixtures / "collection.heic").read_bytes())
+        primary = malformed.index(b"pitm")
+        malformed[primary + 8:primary + 10] = b"\x00\x00"
+        (self.session.path / f"{malformed_id}.image").write_bytes(malformed)
+        status, _headers, error = request(
+            "GET", f"/api/images/{malformed_id}/source?auto_orient=1", headers=auth,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn(b"Unable to decode HEIF thumbnail", error)
+        self.assertFalse(any(path.name.startswith(malformed_id)
+                             for path in (self.session.path / "source-thumbnails").iterdir()))
 
     def test_frontend_notification_and_destination_regression_contracts(self):
         app = (ROOT / "web/app.js").read_text()
@@ -388,6 +474,13 @@ class LocalAppTests(unittest.TestCase):
             queue.start("ask")
         ids = queue.start("replace")
         self.assertEqual(len(ids), 1)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            job = queue.snapshot()[0]
+            if job["status"] not in ("queued", "running", "cancel_requested"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "completed", job["message"])
 
         command = local_app.settings_to_pdf_command(
             {**image["variant"]["settings"], "_effective_orientation": "portrait"},
@@ -623,6 +716,10 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(response.getheader("Content-Type"), "image/png")
         self.assertEqual(response.read(), png(3, 2, 6))
         connection.close()
+        status, error = request("GET", f"/api/images/{image['id']}/source?auto_orient=1",
+                    headers=auth)
+        self.assertEqual(status, 404)
+        self.assertEqual(error, {"error": "Not found."})
         status, changed = request("POST", f"/api/images/{image['id']}/orientation",
                                   json.dumps({"auto_orient": False, "orientation_mode": "auto"}),
                                   auth)

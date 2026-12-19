@@ -20,8 +20,9 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 import webbrowser
 from functools import lru_cache
 
@@ -32,6 +33,8 @@ ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 MAX_UPLOAD = 50 * 1024 * 1024
 MAX_PIXELS = 50_000_000
+SOURCE_THUMBNAIL_MAX_EDGE = 512
+SOURCE_THUMBNAIL_MAX_BYTES = 4 * 1024 * 1024
 SESSION_NAME = re.compile(r"session-[0-9a-f]{32}\Z")
 IMAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_FONT = 10 * 1024 * 1024
@@ -397,6 +400,9 @@ class ImageSession:
     def __init__(self, directory, converter):
         self.directory = Path(directory)
         self.converter = Path(converter)
+        self.source_thumbnail_directory = self.directory / "source-thumbnails"
+        self.source_thumbnail_directory.mkdir(mode=0o700, exist_ok=True)
+        self.source_thumbnail_lock = threading.Lock()
         self.images = {}
         self.lock = threading.Lock()
         self.fonts = list(local_fonts())
@@ -770,6 +776,98 @@ class ImageSession:
             image = self.images.get(image_id)
             return json.loads(json.dumps(image)) if image is not None else None
 
+    @staticmethod
+    def _valid_source_thumbnail(data):
+        if not (29 <= len(data) <= SOURCE_THUMBNAIL_MAX_BYTES):
+            return False
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            return False
+        offset = 8
+        saw_header = False
+        saw_data = False
+        while offset < len(data):
+            if len(data) - offset < 12:
+                return False
+            length = struct.unpack(">I", data[offset:offset + 4])[0]
+            end = offset + length + 12
+            if end > len(data):
+                return False
+            kind = data[offset + 4:offset + 8]
+            payload = data[offset + 8:offset + 8 + length]
+            checksum = struct.unpack(">I", data[offset + 8 + length:end])[0]
+            if zlib.crc32(data[offset + 4:offset + 8 + length]) & 0xffffffff != checksum:
+                return False
+            if not saw_header:
+                if kind != b"IHDR" or length != 13:
+                    return False
+                width, height, depth, color, compression, filtering, interlace = struct.unpack(
+                    ">IIBBBBB", payload,
+                )
+                if (not 0 < width <= SOURCE_THUMBNAIL_MAX_EDGE or
+                        not 0 < height <= SOURCE_THUMBNAIL_MAX_EDGE or
+                        depth != 8 or color != 2 or compression != 0 or
+                        filtering != 0 or interlace != 0):
+                    return False
+                saw_header = True
+            elif kind == b"IHDR":
+                return False
+            elif kind == b"IDAT":
+                saw_data = True
+            elif kind == b"IEND":
+                return length == 0 and saw_data and end == len(data)
+            offset = end
+        return False
+
+    def source_thumbnail(self, image_id, auto_orient, color_managed):
+        mode = f"{'oriented' if auto_orient else 'stored'}-{'managed' if color_managed else 'plain'}"
+        cache_path = self.source_thumbnail_directory / f"{image_id}-{mode}.png"
+        source_path = self.directory / f"{image_id}.image"
+        with self.source_thumbnail_lock:
+            try:
+                cached = (cache_path.read_bytes()
+                          if cache_path.stat().st_size <= SOURCE_THUMBNAIL_MAX_BYTES else b"")
+            except FileNotFoundError:
+                cached = None
+            if cached is not None:
+                if self._valid_source_thumbnail(cached):
+                    return cached
+                cache_path.unlink(missing_ok=True)
+
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{image_id}-", suffix=".tmp", dir=self.source_thumbnail_directory,
+            )
+            os.close(descriptor)
+            temporary_path = Path(temporary_name)
+            try:
+                command = [str(self.converter), "--thumbnail", str(source_path),
+                           str(temporary_path), str(SOURCE_THUMBNAIL_MAX_EDGE)]
+                if auto_orient:
+                    command.append("--auto-orient")
+                if color_managed:
+                    command.append("--color-managed")
+                process_env = os.environ.copy()
+                process_env["TMPDIR"] = str(self.directory)
+                process_env["XDG_CACHE_HOME"] = str(self.directory / "palette-cache")
+                try:
+                    result = subprocess.run(command, cwd=str(ROOT), capture_output=True,
+                                            text=True, encoding="utf-8", errors="replace",
+                                            timeout=120, env=process_env)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError("HEIF thumbnail generation timed out after 120 seconds.") from exc
+                if result.returncode:
+                    detail = result.stderr.strip() or result.stdout.strip() or "HEIF decoder failed."
+                    raise ValueError(f"Unable to decode HEIF thumbnail: {detail[-2000:]}")
+                if temporary_path.stat().st_size > SOURCE_THUMBNAIL_MAX_BYTES:
+                    raise ValueError("HEIF thumbnail exceeded the 4 MiB PNG size limit.")
+                data = temporary_path.read_bytes()
+                if not self._valid_source_thumbnail(data):
+                    raise ValueError("HEIF decoder did not produce a valid bounded PNG thumbnail.")
+                os.chmod(temporary_path, 0o600)
+                os.replace(temporary_path, cache_path)
+                return data
+            finally:
+                temporary_path.unlink(missing_ok=True)
+
     def list_images(self):
         with self.lock:
             return json.loads(json.dumps(list(self.images.values())))
@@ -927,6 +1025,11 @@ class ConversionQueue:
         text_path = work / "result.txt"
         profile_path = work / "result.profile"
         process = None
+        terminal_status = "failed"
+        terminal_message = ""
+        terminal_output = None
+        terminal_warnings = None
+        terminal_metadata_error = None
         try:
             settings = copy.deepcopy(variant["settings"])
             settings["_effective_orientation"] = variant["page_orientation"]
@@ -960,17 +1063,19 @@ class ConversionQueue:
                 else:
                     process_status = None
             if process_status:
-                self._set_status(job_id, "canceled", "Canceled during conversion.")
+                terminal_status = "canceled"
+                terminal_message = "Canceled during conversion."
                 return
             if process.returncode != 0:
                 detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
-                metadata_error = metadata_error_kind(detail)
-                self._set_status(job_id, "failed", detail[-8000:], warnings=[detail[-8000:]] if metadata_error else None)
-                if metadata_error:
-                    job["metadata_error"] = metadata_error
+                terminal_metadata_error = metadata_error_kind(detail)
+                terminal_status = "failed"
+                terminal_message = detail[-8000:]
+                terminal_warnings = [terminal_message] if terminal_metadata_error else None
                 return
             if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
-                self._set_status(job_id, "failed", "Converter finished without producing a PDF.")
+                terminal_status = "failed"
+                terminal_message = "Converter finished without producing a PDF."
                 return
 
             destination = job["destination"]
@@ -978,7 +1083,8 @@ class ConversionQueue:
                 with self.lock:
                     canceled_before_publish = job["status"] == "cancel_requested"
                 if canceled_before_publish:
-                    self._set_status(job_id, "canceled", "Canceled before PDF publication.")
+                    terminal_status = "canceled"
+                    terminal_message = "Canceled before PDF publication."
                     return
                 folder = self.session.validate_folder(destination["folder"])
                 target = folder / job["filename"]
@@ -1005,14 +1111,15 @@ class ConversionQueue:
                 "PDF published successfully after cancellation arrived during publication."
                 if cancellation_arrived else "PDF generated successfully."
             )
-            self._set_status(
-                job_id, "completed", success_message,
-                output=result_path, warnings=warnings,
-            )
+            terminal_status = "completed"
+            terminal_message = success_message
+            terminal_output = result_path
+            terminal_warnings = warnings
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            status = "canceled" if job["status"] == "cancel_requested" else "failed"
-            message = "Canceled during conversion." if status == "canceled" else str(exc)
-            self._set_status(job_id, status, message)
+            with self.lock:
+                canceled = job["status"] == "cancel_requested"
+            terminal_status = "canceled" if canceled else "failed"
+            terminal_message = "Canceled during conversion." if canceled else str(exc)
         finally:
             text_path.unlink(missing_ok=True)
             profile_path.unlink(missing_ok=True)
@@ -1020,6 +1127,10 @@ class ConversionQueue:
             with self.lock:
                 if self.process is process:
                     self.process = None
+                if terminal_metadata_error:
+                    job["metadata_error"] = terminal_metadata_error
+            self._set_status(job_id, terminal_status, terminal_message,
+                             output=terminal_output, warnings=terminal_warnings)
 
 
 PREVIEW_RENDER_VERSION = "ascii-page-preview-v1"
@@ -1147,11 +1258,16 @@ class PreviewQueue:
         pdf_path = work / "result.pdf"
         text_path = work / "result.txt"
         profile_path = work / "result.profile"
-        thumbnail_path = work / "thumbnail.png"
+        thumbnail_path = None
         process = None
         success_status = "failed"
         result_error = ""
         try:
+            descriptor, thumbnail_name = tempfile.mkstemp(
+                prefix=f".{key}-", suffix=".png", dir=self.directory,
+            )
+            os.close(descriptor)
+            thumbnail_path = Path(thumbnail_name)
             settings = copy.deepcopy(variant["settings"])
             settings["_effective_orientation"] = variant["page_orientation"]
             command = settings_to_pdf_command(
@@ -1196,9 +1312,6 @@ class PreviewQueue:
                 pix.save(str(thumbnail_path))
             if not self._png_is_valid(thumbnail_path):
                 raise ValueError("Preview renderer did not produce a valid bounded PNG.")
-            cache_path = self.cache_path(key)
-            os.replace(thumbnail_path, cache_path)
-            os.chmod(cache_path, 0o600)
             success_status = "ready"
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             result_error = str(exc)
@@ -1207,6 +1320,15 @@ class PreviewQueue:
             text_path.unlink(missing_ok=True)
             profile_path.unlink(missing_ok=True)
             shutil.rmtree(work, ignore_errors=True)
+            if thumbnail_path is not None:
+                if success_status == "ready":
+                    try:
+                        os.chmod(thumbnail_path, 0o600)
+                        os.replace(thumbnail_path, self.cache_path(key))
+                    except OSError as exc:
+                        success_status = "failed"
+                        result_error = f"Unable to publish preview: {exc}"
+                thumbnail_path.unlink(missing_ok=True)
             with self.lock:
                 if self.process is process:
                     self.process = None
@@ -1436,8 +1558,13 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self.json_response(500, {"error": f"Unable to create ZIP: {exc}"})
             return
-        match = re.fullmatch(r"/api/images/([0-9a-f]{32})/source", self.path)
+        source_path, query_marker, source_query = self.path.partition("?")
+        has_source_query = bool(query_marker)
+        match = re.fullmatch(r"/api/images/([0-9a-f]{32})/source", source_path)
         if match:
+            if has_source_query and not self.authorized():
+                self.json_response(404, {"error": "Not found."})
+                return
             if not self.authorized():
                 self.json_response(403, {"error": "Unauthorized request."})
                 return
@@ -1446,8 +1573,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(404, {"error": "Image not found."})
                 return
             try:
+                if image["media_type"] == "image/heif":
+                    settings = image["variant"]["settings"]
+                    auto_orient = bool(settings["auto_orient"] and
+                                       not settings["use_stored_orientation"])
+                    color_managed = bool(settings["color_managed"] and
+                                         not settings["retry_without_color_profile"])
+                    if has_source_query:
+                        query = parse_qs(source_query, keep_blank_values=True, strict_parsing=True)
+                        if set(query) - {"auto_orient"} or len(query.get("auto_orient", [])) > 1:
+                            raise ValueError("Invalid HEIF thumbnail options.")
+                        if "auto_orient" in query:
+                            value = query["auto_orient"][0]
+                            if value not in ("0", "1"):
+                                raise ValueError("Invalid HEIF orientation option.")
+                            auto_orient = value == "1"
+                    data = self.server.session.source_thumbnail(
+                        image["id"], auto_orient, color_managed,
+                    )
+                    self.respond(200, data, "image/png")
+                    return
+                if has_source_query:
+                    self.json_response(404, {"error": "Not found."})
+                    return
                 data = (self.server.session.directory / (image["id"] + ".image")).read_bytes()
                 self.respond(200, data, image["media_type"])
+            except ValueError as exc:
+                self.json_response(400, {"error": str(exc)})
             except OSError as exc:
                 self.json_response(500, {"error": f"Unable to read image: {exc}"})
             return
