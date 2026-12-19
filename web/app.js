@@ -13,8 +13,14 @@ const thumbnails = new Map();
 let fonts = [];
 let selected = null;
 const selectedVariants = new Map();
+const selectedTargets = new Set();
 let dirty = false;
 let saving = false;
+let activeSettingsTab = "appearance";
+const informationalNotifications = [];
+const maxInformationalNotifications = 3;
+let overflowCount = 0;
+let overflowMessage = "";
 
 function currentImage() {
   return images.find((item) => item.id === selected) || null;
@@ -27,11 +33,196 @@ function currentVariant() {
   return image.variants?.find((variant) => variant.id === id) || image.variant;
 }
 
-function message(text, info = false) {
+function notificationText(entry) {
+  return entry.repeatCount > 1 ? `${entry.baseText} (${entry.repeatCount} times)` : entry.baseText;
+}
+
+function accrueNotificationTime(entry, now = performance.now()) {
+  if (entry.visibleSince === null) return;
+  entry.visibleTime += now - entry.visibleSince;
+  entry.visibleSince = now;
+}
+
+function startNotificationTimers(entry) {
+  if (entry.paused.size || !entry.node) return;
+  const now = performance.now();
+  entry.visibleSince = now;
+  entry.timerStarted = now;
+  if (entry.remaining !== null) {
+    entry.dismissTimer = setTimeout(() => removeNotification(entry), entry.remaining);
+  }
+  const untilEvictable = 1000 - entry.visibleTime;
+  if (untilEvictable > 0) {
+    entry.eligibleTimer = setTimeout(() => {
+      accrueNotificationTime(entry);
+      entry.visibleSince = performance.now();
+      entry.eligibleTimer = null;
+      flushNotificationOverflow();
+    }, untilEvictable);
+  }
+}
+
+function pauseNotification(entry, reason) {
+  if (entry.paused.has(reason)) return;
+  if (!entry.paused.size) {
+    const now = performance.now();
+    accrueNotificationTime(entry, now);
+    if (entry.remaining !== null && entry.timerStarted !== null) {
+      entry.remaining = Math.max(0, entry.remaining - (now - entry.timerStarted));
+    }
+    if (entry.dismissTimer) clearTimeout(entry.dismissTimer);
+    if (entry.eligibleTimer) clearTimeout(entry.eligibleTimer);
+    entry.dismissTimer = null;
+    entry.eligibleTimer = null;
+    entry.visibleSince = null;
+    entry.timerStarted = null;
+  }
+  entry.paused.add(reason);
+}
+
+function resumeNotification(entry, reason) {
+  if (!entry.paused.has(reason)) return;
+  entry.paused.delete(reason);
+  if (!entry.paused.size) {
+    startNotificationTimers(entry);
+    flushNotificationOverflow();
+  }
+}
+
+function removeNotification(entry, promote = true) {
+  if (!entry.node) return;
+  if (entry.dismissTimer) clearTimeout(entry.dismissTimer);
+  if (entry.eligibleTimer) clearTimeout(entry.eligibleTimer);
+  entry.node.removeEventListener("pointerenter", entry.onPointerEnter);
+  entry.node.removeEventListener("pointerleave", entry.onPointerLeave);
+  entry.node.removeEventListener("focusin", entry.onFocusIn);
+  entry.node.removeEventListener("focusout", entry.onFocusOut);
+  entry.node.remove();
+  informationalNotifications.splice(informationalNotifications.indexOf(entry), 1);
+  entry.node = null;
+  if (promote) flushNotificationOverflow();
+}
+
+function eligibleNotification() {
+  return informationalNotifications.find((entry) =>
+    !entry.paused.size && entry.evictable && entry.visibleTime >= 1000);
+}
+
+function overflowSummary() {
+  if (overflowMessage) {
+    return overflowCount > 1 ? `${overflowMessage} (${overflowCount - 1} other update${overflowCount === 2 ? "" : "s"} summarized).` : overflowMessage;
+  }
+  return `${overflowCount} additional update${overflowCount === 1 ? "" : "s"}.`;
+}
+
+function appendInformationalNotification(text, options = {}) {
+  const entry = {
+    baseText: text, repeatCount: 1, node: document.createElement("p"),
+    paused: new Set(), visibleTime: 0, visibleSince: null, timerStarted: null,
+    remaining: options.timeout === undefined ? 5000 : options.timeout,
+    evictable: options.evictable !== false, dismissTimer: null, eligibleTimer: null,
+  };
+  entry.node.className = "message info";
+  entry.node.tabIndex = 0;
+  entry.node.textContent = text;
+  entry.onPointerEnter = () => pauseNotification(entry, "pointer");
+  entry.onPointerLeave = () => resumeNotification(entry, "pointer");
+  entry.onFocusIn = () => pauseNotification(entry, "focus");
+  entry.onFocusOut = (event) => {
+    if (!entry.node.contains(event.relatedTarget)) resumeNotification(entry, "focus");
+  };
+  entry.node.addEventListener("pointerenter", entry.onPointerEnter);
+  entry.node.addEventListener("pointerleave", entry.onPointerLeave);
+  entry.node.addEventListener("focusin", entry.onFocusIn);
+  entry.node.addEventListener("focusout", entry.onFocusOut);
+  informationalNotifications.push(entry);
+  $("messages").append(entry.node);
+  startNotificationTimers(entry);
+  return entry;
+}
+
+function flushNotificationOverflow() {
+  if (!overflowCount) return;
+  let replace = null;
+  if (informationalNotifications.length >= maxInformationalNotifications) {
+    replace = eligibleNotification();
+    if (!replace) return;
+  }
+  const text = overflowSummary();
+  overflowCount = 0;
+  overflowMessage = "";
+  if (replace) removeNotification(replace, false);
+  appendInformationalNotification(text);
+}
+
+function updateNotification(entry, text, options = {}) {
+  if (!entry) return null;
+  if (!entry.node) {
+    if (options.timeout !== null && options.pendingText) {
+      overflowMessage = options.pendingText;
+      if (!overflowCount) overflowCount = 1;
+      flushNotificationOverflow();
+    }
+    return entry;
+  }
+  entry.baseText = text;
+  entry.repeatCount = 1;
+  entry.node.textContent = text;
+  if (options.evictable !== undefined) entry.evictable = options.evictable;
+  if (options.timeout !== undefined) {
+    if (entry.dismissTimer) clearTimeout(entry.dismissTimer);
+    if (entry.eligibleTimer) clearTimeout(entry.eligibleTimer);
+    entry.dismissTimer = null;
+    entry.eligibleTimer = null;
+    entry.visibleTime = 0;
+    entry.remaining = options.timeout;
+    if (!entry.paused.size) {
+      entry.visibleSince = null;
+      startNotificationTimers(entry);
+    }
+  }
+  return entry;
+}
+
+function message(text, info = false, options = {}) {
+  if (info) {
+    if (options.coalesce !== false) {
+      const repeated = informationalNotifications.find((entry) => entry.baseText === text);
+      if (repeated) {
+        const repeatCount = repeated.repeatCount + 1;
+        if (repeated.remaining !== null) {
+          updateNotification(repeated, text, { timeout: options.timeout ?? 5000 });
+        }
+        repeated.repeatCount = repeatCount;
+        repeated.node.textContent = notificationText(repeated);
+        return repeated;
+      }
+    }
+    if (informationalNotifications.length >= maxInformationalNotifications) {
+      const eligible = eligibleNotification();
+      if (!eligible) {
+        if (options.trackOverflow !== false) {
+          overflowCount++;
+          if (options.pendingText) overflowMessage = options.pendingText;
+        }
+        return null;
+      }
+      if (overflowCount) {
+        overflowCount++;
+        if (options.pendingText) overflowMessage = options.pendingText;
+        removeNotification(eligible, false);
+        flushNotificationOverflow();
+        return null;
+      }
+      removeNotification(eligible, false);
+    }
+    return appendInformationalNotification(text, options);
+  }
   const entry = document.createElement("p");
-  entry.className = info ? "message info" : "message";
+  entry.className = "message";
   entry.textContent = text;
   $("messages").append(entry);
+  return entry;
 }
 
 async function request(path, options = {}) {
@@ -55,16 +246,38 @@ async function loadThumbnail(image) {
 function renderImages() {
   $("image-count").textContent = images.length;
   $("empty-list").hidden = images.length !== 0;
+  $("selection-tools").hidden = images.length === 0;
+  const selectedCount = selectedTargets.size;
+  $("selection-count").textContent = `${selectedCount} image${selectedCount === 1 ? "" : "s"} selected`;
+  $("apply-selected").disabled = saving || selectedCount === 0;
+  $("clear-selection").disabled = saving || selectedCount === 0;
   const list = $("image-list");
-  const focusedImage = list.contains(document.activeElement) ? document.activeElement.dataset.imageId : null;
+  const focusedControl = list.contains(document.activeElement) ? {
+    imageId: document.activeElement.closest("[data-image-id]")?.dataset.imageId,
+    selector: document.activeElement.matches(".image-select") ? ".image-select" : ".image-target-select",
+  } : null;
   list.replaceChildren();
   for (const image of images) {
+    const row = document.createElement("div");
+    row.className = `image-item${image.id === selected ? " selected" : ""}${selectedTargets.has(image.id) ? " target-selected" : ""}`;
+    row.dataset.imageId = image.id;
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "image-target-select";
+    checkbox.checked = selectedTargets.has(image.id);
+    checkbox.disabled = saving;
+    checkbox.setAttribute("aria-label", `Select ${image.name} to receive the current settings`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedTargets.add(image.id);
+      else selectedTargets.delete(image.id);
+      renderImages();
+    });
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "image-select";
     button.dataset.imageId = image.id;
     button.disabled = saving;
-    button.className = `image-item${image.id === selected ? " selected" : ""}`;
-    button.setAttribute("aria-pressed", String(image.id === selected));
+    button.setAttribute("aria-current", String(image.id === selected));
     const source = thumbnails.get(image.id);
     const thumb = document.createElement(source ? "img" : "span");
     thumb.className = source ? "thumb" : "thumb thumb-placeholder";
@@ -92,10 +305,11 @@ function renderImages() {
       selected = image.id;
       render();
     });
-    list.append(button);
+    row.append(checkbox, button);
+    list.append(row);
   }
-  if (focusedImage) {
-    Array.from(list.children).find((button) => button.dataset.imageId === focusedImage)?.focus();
+  if (focusedControl?.imageId) {
+    Array.from(list.querySelectorAll("[data-image-id]")).find((row) => row.dataset.imageId === focusedControl.imageId)?.querySelector(focusedControl.selector)?.focus();
   }
 }
 
@@ -139,6 +353,16 @@ function render() {
 }
 
 async function addFiles(files) {
+  if (!files.length) return;
+  const total = files.length;
+  const batchNotification = message(`Adding images: 0 of ${total} processed.`, true, {
+    coalesce: false, timeout: null, evictable: false, trackOverflow: false,
+  });
+  const failures = [];
+  const warnings = [];
+  let added = 0;
+  let processed = 0;
+  let lastProgressAt = performance.now();
   for (const file of files) {
     try {
       if (file.size > 50 * 1024 * 1024) throw new Error("File exceeds the 50 MiB limit.");
@@ -152,15 +376,46 @@ async function addFiles(files) {
       try {
         await loadThumbnail(image);
       } catch (error) {
-        message(`${image.name}: thumbnail unavailable: ${error.message}`);
+        warnings.push(`${image.name}: thumbnail unavailable: ${error.message}`);
+        addUploadDetail("Thumbnail warning", `${image.name}: ${error.message}`);
       }
+      added++;
       if (!dirty && !saving) render();
       else renderImages();
-      message(`Added ${image.name}.`, true);
     } catch (error) {
-      message(`${file.name}: ${error.message}`);
+      failures.push(`${file.name}: ${error.message}`);
+      addUploadDetail("Upload failed", `${file.name}: ${error.message}`);
+    } finally {
+      processed++;
+      const now = performance.now();
+      if (now - lastProgressAt >= 1000) {
+        updateNotification(batchNotification, `Adding images: ${processed} of ${total} processed.`, {
+          timeout: null, evictable: false,
+        });
+        lastProgressAt = now;
+      }
     }
   }
+  const failureSummary = failures.length ? `; ${failures.length} failed` : "";
+  const warningSummary = warnings.length ? `; ${warnings.length} succeeded with thumbnail warning${warnings.length === 1 ? "" : "s"}` : "";
+  const summary = `Added ${added} of ${total} images${failureSummary}${warningSummary}.`;
+  if (batchNotification) {
+    updateNotification(batchNotification, summary, { timeout: 5000, evictable: true });
+  } else {
+    message(summary, true, { pendingText: summary });
+  }
+}
+
+let uploadDetailCount = 0;
+
+function addUploadDetail(kind, text) {
+  const details = $("upload-details");
+  uploadDetailCount++;
+  details.hidden = false;
+  $("upload-details-summary").textContent = `Upload details (${uploadDetailCount})`;
+  const item = document.createElement("li");
+  item.textContent = `${kind}: ${text}`;
+  $("upload-detail-list").append(item);
 }
 
 const settingsFields = {
@@ -255,6 +510,50 @@ function updateSettingsDisplay() {
   }
 }
 
+function activateSettingsTab(name, moveFocus = false) {
+  activeSettingsTab = name;
+  for (const tab of document.querySelectorAll('[role="tab"]')) {
+    const active = tab.id === `tab-${name}`;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(`panel-${tab.id.slice(4)}`).hidden = !active;
+    if (active && moveFocus) tab.focus();
+  }
+}
+
+function initializeSettingsTabs() {
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  for (const [index, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => activateSettingsTab(tab.id.slice(4)));
+    tab.addEventListener("keydown", (event) => {
+      let next = index;
+      if (event.key === "ArrowRight") next = (tabs.indexOf(tab) + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (tabs.indexOf(tab) - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateSettingsTab(tabs[next].id.slice(4), true);
+    });
+  }
+  activateSettingsTab(activeSettingsTab);
+}
+
+function fieldValidationError(text, fieldId) {
+  const error = new Error(text);
+  error.fieldId = fieldId;
+  return error;
+}
+
+function presentSettingsError(error) {
+  const field = error.fieldId && $(error.fieldId);
+  const panel = field?.closest('[role="tabpanel"]');
+  if (panel) activateSettingsTab(panel.id.slice("panel-".length));
+  $("settings-error").textContent = error.message;
+  $("settings-error").hidden = false;
+  $("settings-error").focus();
+}
+
 function readSettings() {
   const value = (id) => $(id).value;
   const number = (id, label, min, max, integer = false, optional = false) => {
@@ -263,7 +562,7 @@ function readSettings() {
     const n = Number(raw);
     if (raw === "" || !Number.isFinite(n) || n < min || n > max ||
         (min === 0 && id !== "margin" && n === 0) || (integer && !Number.isSafeInteger(n))) {
-      throw new Error(label);
+      throw fieldValidationError(label, id);
     }
     return n;
   };
@@ -284,13 +583,13 @@ function readSettings() {
     dpi: number("dpi", "Measurement DPI must be a whole number between 1 and 1200.", 1, 1200, true),
     palette_cache: $("palette-cache").checked, converter: value("converter"), verbose: $("verbose").checked,
   };
-  if (settings.color_aware && settings.contrast === "1") throw new Error("Color-aware output cannot use contrast 1.");
+    if (settings.color_aware && settings.contrast === "1") throw fieldValidationError("Color-aware output cannot use contrast 1.", "contrast");
   if (charset === "custom" && (!settings.characters || [...settings.characters].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) > 126) ||
-      new Set(settings.characters).size !== settings.characters.length)) throw new Error("Custom characters must be unique printable ASCII characters.");
-  if (!settings.font_path) throw new Error("Choose a compatible local TrueType font.");
+      new Set(settings.characters).size !== settings.characters.length)) throw fieldValidationError("Custom characters must be unique printable ASCII characters.", "characters");
+    if (!settings.font_path) throw fieldValidationError("Choose a compatible local TrueType font.", "font-path");
   const dimensions = page === "Letter" ? [8.5, 11] : page === "A4" ? [210 / 25.4, 297 / 25.4] : [settings.page_width, settings.page_height];
-  if (settings.margin * 2 >= Math.min(...dimensions)) throw new Error("Margins must leave usable space on the page.");
-  if (!settings.converter.trim()) throw new Error("Enter the converter executable path.");
+    if (settings.margin * 2 >= Math.min(...dimensions)) throw fieldValidationError("Margins must leave usable space on the page.", "margin");
+    if (!settings.converter.trim()) throw fieldValidationError("Enter the converter executable path.", "converter");
   return settings;
 }
 
@@ -302,7 +601,7 @@ async function saveSettings(event) {
   try {
     const settings = readSettings();
     saving = true;
-    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #file-picker")
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #image-list input, #file-picker")
       .forEach((control) => { control.disabled = true; });
     const response = await request(`/api/images/${image.id}/variants/${variant.id}/settings`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings),
@@ -311,12 +610,10 @@ async function saveSettings(event) {
     dirty = false;
     render();
   } catch (error) {
-    $("settings-error").textContent = error.message;
-    $("settings-error").hidden = false;
-    $("settings-error").focus();
+    presentSettingsError(error);
   } finally {
     saving = false;
-    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #file-picker")
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #image-list input, #file-picker")
       .forEach((control) => { control.disabled = false; });
     updateSettingsDisplay();
   }
@@ -552,6 +849,7 @@ $("file-picker").addEventListener("change", (event) => {
   addFiles(Array.from(event.target.files));
   event.target.value = "";
 });
+initializeSettingsTabs();
 const drop = $("drop-zone");
 for (const eventName of ["dragenter", "dragover"]) {
   drop.addEventListener(eventName, (event) => { event.preventDefault(); drop.classList.add("dragging"); });
@@ -611,24 +909,38 @@ $("rename-variant").addEventListener("click", async () => {
 $("remove-variant").addEventListener("click", async () => {
   if (currentVariant() && confirm("Remove this variant?")) await variantAction("remove");
 });
-$("apply-all").addEventListener("click", async () => {
-  if (!confirm("Apply the saved settings to every variant of every image? Filenames and destinations will not change.")) return;
+$("apply-selected").addEventListener("click", async () => {
+  if (!selectedTargets.size) return;
+  const imageIds = Array.from(selectedTargets);
+  if (!confirm(`Apply the settings currently shown to ${imageIds.length} selected image${imageIds.length === 1 ? "" : "s"}' active variant${imageIds.length === 1 ? "" : "s"}? Other variants, filenames, and destinations will not change.`)) return;
   try {
     const settings = readSettings();
-    const response = await request("/api/apply-settings", {
+    saving = true;
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #file-picker")
+      .forEach((control) => { control.disabled = true; });
+    renderImages();
+    const response = await request("/api/apply-settings-selected", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ settings }),
+      body: JSON.stringify({ image_ids: imageIds, settings }),
     });
     const result = await response.json();
     result.forEach((image) => {
       images[images.findIndex((item) => item.id === image.id)] = image;
     });
-    dirty = false;
-    render();
-    message("Settings applied to all variants. Filenames and destinations were preserved.", true);
+    if (imageIds.includes(selected)) {
+      dirty = false;
+      render();
+    } else {
+      renderImages();
+    }
+    message(`Settings applied to ${imageIds.length} selected image${imageIds.length === 1 ? "" : "s"}.`, true);
   } catch (error) {
-    $("settings-error").textContent = error.message;
-    $("settings-error").hidden = false;
+    presentSettingsError(error);
+  } finally {
+    saving = false;
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #file-picker")
+      .forEach((control) => { control.disabled = false; });
+    renderImages();
   }
 });
 for (const radio of document.querySelectorAll('input[name="batch-destination"]')) {

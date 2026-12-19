@@ -31,11 +31,20 @@
       </div>
     </section>
     <div id="messages" role="status" aria-live="polite"></div>
+    <details id="upload-details" class="upload-details" hidden>
+      <summary id="upload-details-summary">Upload details</summary>
+      <ul id="upload-detail-list"></ul>
+    </details>
     <div class="workspace">
       <section class="panel">
         <div class="panel-heading"><div><p class="eyebrow">YOUR WORKSPACE</p><h2>Images &amp; variants</h2></div>
           <span id="image-count" class="count">0</span></div>
         <p class="muted">Each image starts with its own original variant.</p>
+        <div id="selection-tools" class="selection-tools" hidden>
+          <span id="selection-count" class="muted"></span>
+          <button id="apply-selected" class="secondary" type="button" disabled>Apply current settings</button>
+          <button id="clear-selection" class="secondary" type="button">Clear selection</button>
+        </div>
         <div id="image-list" class="image-list"></div>
         <p id="empty-list" class="empty">Your selected images will appear here.</p>
       </section>
@@ -61,6 +70,13 @@
           <p id="dimensions" class="muted"></p>
           <form id="settings-form" novalidate>
             <p class="muted">Changes apply to this variant only. Orientation saves automatically; save other changes before selecting another image.</p>
+            <div class="settings-tabs" role="tablist" aria-label="Image setup settings">
+              <button id="tab-appearance" class="settings-tab" type="button" role="tab" aria-controls="panel-appearance" aria-selected="true" tabindex="0">Appearance</button>
+              <button id="tab-detail" class="settings-tab" type="button" role="tab" aria-controls="panel-detail" aria-selected="false" tabindex="-1">Detail &amp; Characters</button>
+              <button id="tab-page" class="settings-tab" type="button" role="tab" aria-controls="panel-page" aria-selected="false" tabindex="-1">Page &amp; Font</button>
+              <button id="tab-advanced" class="settings-tab" type="button" role="tab" aria-controls="panel-advanced" aria-selected="false" tabindex="-1">Advanced</button>
+            </div>
+            <div id="panel-appearance" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-appearance" tabindex="0">
             <fieldset>
               <legend>Appearance</legend>
               <label class="check"><input id="color-aware" type="checkbox"><span><strong>Color-aware</strong><small>Use colored ink to approximate the source colors.</small></span></label>
@@ -76,6 +92,8 @@
               </label>
               <p id="contrast-help" class="muted">Contrast 1 stretches brightness; palette-range already stretches monochrome images.</p>
             </fieldset>
+            </div>
+            <div id="panel-detail" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-detail" tabindex="0" hidden>
             <fieldset>
               <legend>Detail</legend>
               <p class="muted">Choose one method for balancing detail and readable character size.</p>
@@ -102,6 +120,8 @@
                 <small>One or more unique printable ASCII characters; spaces count.</small>
               </label>
             </fieldset>
+            </div>
+            <div id="panel-page" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-page" tabindex="0" hidden>
             <fieldset>
               <legend>Page</legend>
               <label class="field" for="font-path">Monospaced TrueType font
@@ -144,6 +164,8 @@
                 <p id="layout-caption" class="muted">Page layout illustration, not rendered artwork. <span id="effective-orientation"></span></p>
               </div>
             </fieldset>
+            </div>
+            <div id="panel-advanced" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-advanced" tabindex="0" hidden>
             <fieldset>
               <legend>Advanced</legend>
               <label class="field" for="dpi">Measurement DPI
@@ -155,14 +177,13 @@
                 <input id="converter" type="text" autocomplete="off">
                 <small>Path to the executable ppm-ascii converter.</small>
               </label>
-              <label class="check"><input id="verbose" type="checkbox"><span><strong>Diagnostic output</strong><small>Report cache and conversion details when generation is available.</small></span></label>
+              <label class="check"><input id="verbose" type="checkbox"><span><strong>Diagnostic output</strong><small>Report cache and conversion details during PDF generation.</small></span></label>
             </fieldset>
+            </div>
             <p id="settings-error" class="form-error" role="alert" tabindex="-1" hidden></p>
             <p id="settings-status" role="status" aria-live="polite"></p>
             <button type="submit" id="save-settings">Save settings</button>
-            <button id="apply-all" class="secondary" type="button">Apply settings to all</button>
           </form>
-          <p class="notice">Destination setup is available now. PDF generation is completed in a later phase.</p>
         </div>
       </section>
     </div>

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import struct
 import subprocess
 import sys
@@ -17,6 +18,17 @@ import local_app
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def pkg_config_flags(*packages):
+    try:
+        result = subprocess.run(
+            ["pkg-config", "--cflags", "--libs", *packages],
+            check=True, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return shlex.split(result.stdout)
 
 
 def chunk(kind, data):
@@ -43,13 +55,17 @@ class LocalAppTests(unittest.TestCase):
         cls.converter = Path(cls.build.name) / "ppm-ascii"
         cls.jpeg = Path(cls.build.name) / "make-jpeg"
         cls.webp = Path(cls.build.name) / "make-webp"
+        native_flags = pkg_config_flags(
+            "libpng", "libjpeg", "libwebpdemux", "libwebp", "libexif", "lcms2",
+        ) or ["-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2"]
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), "-lpng",
-                        "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2"], check=True)
+                        "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), *native_flags], check=True)
+        jpeg_flags = pkg_config_flags("libjpeg") or ["-ljpeg"]
         subprocess.run(["gcc", "-O2", "-o", str(cls.jpeg), str(ROOT / "tests/make_jpeg.c"),
-                        "-ljpeg"], check=True)
+                        *jpeg_flags], check=True)
+        webp_flags = pkg_config_flags("libwebpmux", "libwebp") or ["-lwebpmux", "-lwebp"]
         subprocess.run(["gcc", "-O2", "-o", str(cls.webp), str(ROOT / "tests/make_webp.c"),
-                        "-lwebpmux", "-lwebp"], check=True)
+                        *webp_flags], check=True)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -105,6 +121,33 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(self.images.get(square["id"])["variant"]["orientation_mode"], "auto")
         with self.assertRaises(ValueError):
             self.images.update(first_id, "false", "auto")
+
+    def test_apply_settings_to_selected_updates_only_active_variants(self):
+        source = self.add(png(3, 2), "source.png")
+        target = self.add(png(2, 3), "target.png")
+        target_original = target["variants"][0]
+        target = self.images.add_variant(target["id"], "Alternate")
+        target_alternate = target["variant"]
+        settings = source["variant"]["settings"].copy()
+        source_settings = settings.copy()
+        settings["invert"] = not settings["invert"]
+
+        result = self.images.apply_settings_to_selected([target["id"]], settings)
+        updated = result[0]
+        original_after = next(item for item in updated["variants"] if item["id"] == target_original["id"])
+        alternate_after = next(item for item in updated["variants"] if item["id"] == target_alternate["id"])
+
+        self.assertEqual(original_after["settings"], target_original["settings"])
+        self.assertEqual(alternate_after["settings"], settings)
+        self.assertEqual(alternate_after["filename"], target_alternate["filename"])
+        self.assertEqual(alternate_after["destination"], target_alternate["destination"])
+        self.assertEqual(self.images.get(source["id"])["variant"]["settings"], source_settings)
+
+        with self.assertRaises(KeyError):
+            self.images.apply_settings_to_selected([target["id"], "f" * 32], settings)
+        current = self.images.get(target["id"])
+        current_alternate = next(item for item in current["variants"] if item["id"] == target_alternate["id"])
+        self.assertEqual(current_alternate["settings"], settings)
 
     def test_all_exif_orientations_follow_effective_dimensions(self):
         for orientation in range(1, 9):

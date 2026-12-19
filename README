@@ -72,14 +72,19 @@ an independent original variant per image. It limits each upload to 50 MiB and
 orientation depends on browser support; the displayed effective dimensions
 and selected page orientation determine the intended conversion settings.
 Each variant has independent settings; orientation changes save automatically.
-Select Save settings for other changes before switching images. Compatible
+Settings are organized into Appearance, Detail & Characters, Page & Font, and
+Advanced tabs; switching tabs preserves unsaved edits. Select Save settings for
+other changes before switching images. Informational confirmations dismiss after
+five seconds unless hovered or focused. Multi-image uploads report one batch
+summary, with upload failures and thumbnail warnings available in expandable
+details. Compatible
 local monospaced TrueType fonts are listed, and another
 .ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
 the private session. If no compatible font is found, select one explicitly.
 The layout illustration is proportional and is not a preview of the artwork.
-Variants can be added, duplicated, renamed, and removed. Apply settings to all
-copies conversion settings across variants and recalculates automatic image
-orientation for each image; filenames and destinations are preserved. Batch and
+Variants can be added, duplicated, renamed, and removed. Select images and apply
+the current settings to each selected image's active variant; other variants,
+filenames, and destinations are preserved. Batch and
 per-variant destinations are available for browser downloads or a local folder.
 Filename conflicts are detected within a batch and against existing local PDFs.
 Generation runs variants sequentially through the existing CLI with argument
