@@ -161,6 +161,31 @@ class LocalAppTests(unittest.TestCase):
         queued = queue.cancel(ids[0])
         self.assertIn(queued["status"], ("completed", "failed", "canceled"))
 
+    def test_phase6_security_conflict_recheck_and_no_shell_execution(self):
+        image = self.add(png(3, 2), "security.png")
+        variant = image["variant"]
+        variant["filename"] = "existing.pdf"
+        existing = Path(self.temp.name) / "existing.pdf"
+        existing.write_bytes(b"%PDF-existing")
+        self.images.set_batch_destination("folder", self.temp.name)
+        queue = local_app.ConversionQueue(self.images)
+        with self.assertRaises(ValueError):
+            queue.start("ask")
+        ids = queue.start("replace")
+        self.assertEqual(len(ids), 1)
+
+        command = local_app.settings_to_pdf_command(
+            {**image["variant"]["settings"], "_effective_orientation": "portrait"},
+            Path(self.temp.name) / "input.png",
+            Path(self.temp.name) / "output.pdf",
+            Path(self.temp.name) / "output.txt",
+            Path(self.temp.name) / "output.profile",
+            self.converter,
+        )
+        self.assertIsInstance(command, list)
+        self.assertEqual(command[0], sys.executable)
+        self.assertNotIn("sh", command)
+
     def test_phase5_cancel_all_terminates_queued_and_running_jobs(self):
         image = self.add(png(3, 2), "cancel.png")
         self.images.add_variant(image["id"], "Second")

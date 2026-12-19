@@ -702,6 +702,8 @@ class ConversionQueue:
         if policy not in ("ask", "replace", "rename", "skip"):
             raise ValueError("Choose replace, rename, or skip for filename conflicts.")
         report = self.session.collision_report(policy)
+        if policy == "ask" and report["conflicts"]:
+            raise ValueError("Resolve filename conflicts before generation.")
         used = set()
         jobs = []
         for image in self.session.list_images():

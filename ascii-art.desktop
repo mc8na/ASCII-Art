@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ASCII Art PDF
+Comment=Convert images to ASCII-art PDFs locally
+Categories=Graphics;Utility;
+Terminal=true
+Exec=/bin/bash -lc 'cd /absolute/path/to/ASCII-Art && ./launch_app.sh'

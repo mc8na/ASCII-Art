@@ -12,9 +12,56 @@ gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebp
 
 Local browser app (settings checkpoint):
 
-After building the converter, start the app with:
+## macOS source setup
 
-python3 local_app.py
+From a Terminal at the cloned repository:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
+  -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+./launch_app.sh
+```
+
+Install Homebrew development packages without the app doing it for you:
+`brew install little-cms2 libpng jpeg libwebp libexif`. macOS needs a compatible
+monospaced TrueType font. DejaVu Sans Mono can be uploaded through the app or
+installed locally. The app will list the system and user font directories.
+
+## Linux source setup
+
+Debian/Ubuntu:
+
+```sh
+sudo apt-get install gcc libpng-dev libjpeg-dev libwebp-dev libexif-dev liblcms2-dev
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
+  -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+./launch_app.sh
+```
+
+Equivalent packages and commands apply on other Linux distributions. The
+launcher intentionally does not install packages or request administrator
+access.
+
+## Launch and optional shortcuts
+
+`launch_app.sh` checks prerequisites and starts `local_app.py`; it does not
+silently install anything. Add `--no-browser` to print the URL without opening
+a browser:
+
+```sh
+./launch_app.sh --no-browser
+```
+
+macOS: open `ASCII-Art.command` by double-clicking it, or create an alias or
+Finder shortcut to that file. Linux: copy `ascii-art.desktop` to
+`~/.local/share/applications/`, replace the repository path in its `Exec`
+line, and run `chmod +x ~/.local/share/applications/ascii-art.desktop`.
 
 It opens a browser on a loopback-only local server. If the browser does not open,
 copy the printed URL into it; the URL grants access to the current session, so
@@ -46,6 +93,18 @@ the server. If the process is interrupted, the next app launch cleans up
 verified inactive app sessions; active sessions and unrelated directories are
 left alone. Session images and settings are not retained after shutdown.
 This launcher uses POSIX file locking and is intended for macOS and Linux.
+
+## Local-service security
+
+The browser app binds only to `127.0.0.1`, requires the random session token,
+checks the loopback Host header and allowed Origin, and sends no-store headers.
+Static application files are local; state-changing API requests require the
+session token and matching origin. Uploads and uploaded fonts are decoded or
+validated in private session storage. Local PDF publication refuses symbolic
+links and rechecks existing targets; text grids and palette profiles remain in
+temporary session directories. Conversion, font, and folder operations use
+argument arrays or native chooser commands, never a shell command built from
+user input.
 
 Run:
 ./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert] [--auto-orient] [--color-managed]
