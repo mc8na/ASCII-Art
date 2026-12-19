@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import shlex
 import struct
 import subprocess
 import sys
@@ -17,20 +16,10 @@ from unittest import mock
 import zlib
 
 import local_app
+from tests.native_build import converter_flags, pkg_config_flags
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def pkg_config_flags(*packages):
-    try:
-        result = subprocess.run(
-            ["pkg-config", "--cflags", "--libs", *packages],
-            check=True, capture_output=True, text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return []
-    return shlex.split(result.stdout)
 
 
 def chunk(kind, data):
@@ -57,9 +46,7 @@ class LocalAppTests(unittest.TestCase):
         cls.converter = Path(cls.build.name) / "ppm-ascii"
         cls.jpeg = Path(cls.build.name) / "make-jpeg"
         cls.webp = Path(cls.build.name) / "make-webp"
-        native_flags = pkg_config_flags(
-            "libpng", "libjpeg", "libwebpdemux", "libwebp", "libexif", "lcms2",
-        ) or ["-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2"]
+        native_flags = converter_flags()
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), *native_flags], check=True)
         jpeg_flags = pkg_config_flags("libjpeg") or ["-ljpeg"]
@@ -78,6 +65,76 @@ class LocalAppTests(unittest.TestCase):
 
     def add(self, data, name="image.png"):
         return self.images.add(io.BytesIO(data), name)
+
+    def test_heif_upload_preview_pdf_and_cleanup(self):
+        fixture = (ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes()
+        image = self.add(fixture, "renamed.dat")
+        self.assertEqual(image["media_type"], "image/heif")
+        self.assertEqual(image["stored_dimensions"], (64, 64))
+        self.assertEqual(image["oriented_dimensions"], (2, 4))
+        if not image["variant"]["settings"]["font_path"]:
+            self.skipTest("No compatible font available")
+        try:
+            import fitz  # noqa: F401
+            import reportlab  # noqa: F401
+        except ImportError:
+            self.skipTest("PDF preview dependencies are not installed")
+        cli_pdf = Path(self.temp.name) / "direct.pdf"
+        command = [sys.executable, str(ROOT / "ascii_pdf.py"),
+                   str(ROOT / "tests/fixtures/heif/rotated-alpha.heic"), str(cli_pdf),
+                   "--image", "--font", image["variant"]["settings"]["font_path"],
+                   "--converter", str(self.converter), "--auto-orient", "--color-managed"]
+        result = subprocess.run(command, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(cli_pdf.read_bytes().startswith(b"%PDF-"))
+        preview = local_app.PreviewQueue(self.images)
+        variant_id = image["variant"]["id"]
+        preview.request(image["id"], variant_id)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            status = preview.status(image["id"], variant_id)
+            if status["status"] in ("ready", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(status["status"], "ready", status.get("error"))
+        self.assertTrue(preview.cache_path(status["key"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        queue = local_app.ConversionQueue(self.images)
+        queue.start("ask")
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            job = queue.snapshot()[0]
+            if job["status"] not in ("queued", "running", "cancel_requested"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "completed", job["message"])
+        self.assertTrue(Path(job["output"]).read_bytes().startswith(b"%PDF-"))
+        self.assertFalse(any(path.name.startswith("ascii-preview-") for path in self.session.path.iterdir()))
+        self.assertFalse(any(path.suffix in (".txt", ".profile") for path in self.session.path.iterdir()))
+        self.assertFalse(any(path.suffix in (".txt", ".profile") for path in Path(job["output"]).parent.iterdir()))
+
+    def test_heif_orientation_recovery_retains_media_type(self):
+        fixture = (ROOT / "tests/fixtures/heif/exif-only.heic").read_bytes()
+        good = (b"II\x2a\x00\x08\x00\x00\x00\x01\x00"
+                b"\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00")
+        bad = good[:18] + b"\x09" + good[19:]
+        self.assertEqual(fixture.count(good), 1)
+        image = self.add(fixture.replace(good, bad), "broken.heic")
+        self.assertEqual(image["media_type"], "image/heif")
+        self.assertTrue(image["orientation_metadata_error"])
+        self.assertTrue(image["variant"]["settings"]["use_stored_orientation"])
+
+    def test_heif_sequence_requires_primary_still_image(self):
+        fixture = (ROOT / "tests/fixtures/heif/sequence.heic").read_bytes()
+        image = self.add(fixture, "sequence.heic")
+        self.assertEqual(image["media_type"], "image/heif")
+        self.assertEqual(image["stored_dimensions"], (64, 64))
+
+        mutated = bytearray(fixture)
+        primary = mutated.index(b"pitm")
+        self.assertEqual(mutated[primary + 8:primary + 10], b"\x00\x01")
+        mutated[primary + 8:primary + 10] = b"\x00\x00"
+        with self.assertRaises(ValueError):
+            self.add(mutated, "missing-primary.heic")
 
     def test_frontend_notification_and_destination_regression_contracts(self):
         app = (ROOT / "web/app.js").read_text()

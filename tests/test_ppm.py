@@ -7,6 +7,7 @@ import threading
 import unittest
 
 import ascii_pdf
+from tests.native_build import converter_flags
 from pathlib import Path
 
 try:
@@ -51,12 +52,7 @@ class PPMCLITests(unittest.TestCase):
                 "-o",
                 str(cls.executable),
                 str(ROOT / "ppm.c"),
-                "-lpng",
-                "-ljpeg",
-                "-lwebpdemux",
-                "-lwebp",
-                "-llcms2",
-                "-lexif",
+                *converter_flags(),
             ],
             check=True,
         )
@@ -518,7 +514,7 @@ class PPMCLITests(unittest.TestCase):
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
                 str(ROOT / "tests" / "inject_output_error.c"),
-                "-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif",
+                *converter_flags(),
                 "-Wl,--wrap=rename", "-Wl,--wrap=fputc",
             ],
             check=True,
@@ -571,7 +567,7 @@ class PPMCLITests(unittest.TestCase):
                 "gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-o", str(executable), str(ROOT / "ppm.c"),
                 str(ROOT / "tests" / "inject_read_error.c"), "-Wl,--wrap=fopen",
-                "-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif",
+                *converter_flags(),
             ],
             check=True,
         )

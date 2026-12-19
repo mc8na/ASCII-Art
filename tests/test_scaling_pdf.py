@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import ascii_conversion
 import ascii_pdf
+from tests.native_build import converter_flags
 
 try:
     from pypdf import PdfReader
@@ -33,8 +34,7 @@ class ScalingTests(unittest.TestCase):
         cls.addClassCleanup(cls.build.cleanup)
         cls.exe = Path(cls.build.name) / "converter"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg",
-                        "-lwebpdemux", "-lwebp", "-llcms2", "-lexif"],
+                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), *converter_flags()],
                        check=True)
 
     def setUp(self):
@@ -399,8 +399,8 @@ class PDFTests(unittest.TestCase):
         cls.addClassCleanup(cls.build.cleanup)
         cls.converter = Path(cls.build.name) / "ppm-ascii"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"), "-lpng",
-                        "-ljpeg", "-lwebpdemux", "-lwebp", "-llcms2", "-lexif"], check=True)
+                        "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"),
+                        *converter_flags()], check=True)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

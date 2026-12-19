@@ -142,7 +142,7 @@ def metadata_error_kind(detail):
     orientation_markers = (
         "invalid png exif orientation", "invalid jpeg exif orientation",
         "invalid webp exif orientation", "webp exif metadata is too large",
-        "exif metadata is too large",
+        "exif metadata is too large", "invalid heif exif orientation",
     )
     if any(marker in text for marker in orientation_markers):
         return "orientation"
@@ -152,7 +152,8 @@ def metadata_error_kind(detail):
         "png chr m metadata", "png chrm metadata", "png chrom metadata", "png chr m",
         "invalid png gamma metadata", "png chromaticities", "png iccp",
         "unsupported jpeg icc", "invalid jpeg metadata", "invalid jpeg icc",
-        "webp icc profile is too large", "invalid webp icc",
+        "webp icc profile is too large", "invalid webp icc", "heif icc profile",
+        "heif color metadata",
     )
     if any(marker in text for marker in color_markers):
         return "color-profile"
@@ -310,9 +311,11 @@ def media_type(path):
         return "image/jpeg"
     if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
         return "image/webp"
+    if header[4:8] == b"ftyp":
+        return "image/heif"
     if header.startswith(b"P6"):
         return "image/x-portable-pixmap"
-    raise ValueError("Unsupported image. Choose a PNG, JPEG, still WebP, or P6 PPM.")
+    raise ValueError("Unsupported image. Choose a PNG, JPEG, still WebP, HEIC/HEIF, or P6 PPM.")
 
 
 def page_orientation(dimensions):
@@ -427,8 +430,8 @@ class ImageSession:
             try:
                 oriented = image_dimensions(self.converter, path, auto_orient=True)
             except ValueError as exc:
-                kind = metadata_error_kind(str(exc))
-                if kind != "orientation":
+                error_kind = metadata_error_kind(str(exc))
+                if error_kind != "orientation":
                     raise
                 orientation_metadata_error = True
                 oriented = stored

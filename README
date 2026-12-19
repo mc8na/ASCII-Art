@@ -1,17 +1,20 @@
-This program converts P6 PPM, PNG, JPEG, and still WebP images into ASCII art text.
-It detects the format from the input contents and reads the first image.
+This program converts P6 PPM, PNG, JPEG, still WebP, and HEVC HEIC/HEIF images into ASCII art text.
+It detects the format from the input contents and reads the primary HEIF image.
 By default the text grid is aspect-corrected for DejaVu Sans Mono with fixed
 line spacing. P6 supports maximum sample values from 1 to
 65535, including one-byte and two-byte, big-endian samples. Plain P3 PPM
 images are not supported.
 
 Build on a POSIX system with GCC and the libpng, libjpeg, libwebp, libexif,
-and Little CMS development packages (for example, libpng-dev, libjpeg-dev,
-libwebp-dev, libexif-dev, and liblcms2-dev on Debian/Ubuntu):
+Little CMS, and libheif 1.23.7 or newer development packages:
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif)
 If pkg-config metadata is unavailable, use the platform's include and linker
-paths with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2`.
+paths with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2 -lheif`.
+libheif must have an HEVC decoder such as libde265, either built in or
+available as a loadable plugin at runtime. Installing libheif alone does not
+guarantee that its HEVC decoder is enabled. Where provided, run
+`heif-convert --list-decoders` to inspect available decoders.
 
 Local browser app (settings checkpoint):
 
@@ -24,13 +27,14 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif)
 ./launch_app.sh
 ```
 
 Install native development packages without the app doing it for you. With
-Homebrew, run `brew install pkgconf little-cms2 libpng jpeg libwebp libexif`.
-With MacPorts, run `sudo port install pkgconfig lcms2 libpng jpeg libwebp libexif`.
+Homebrew, run `brew install pkgconf little-cms2 libpng jpeg libwebp libexif libheif libde265`.
+With MacPorts, run `sudo port install pkgconfig lcms2 libpng jpeg libwebp libexif libheif`;
+the MacPorts libheif package depends on libde265.
 pkg-config supplies package-manager-specific header and library paths, including
 the path to `jpeglib.h`. macOS needs a compatible monospaced TrueType font.
 DejaVu Sans Mono can be uploaded through the app or installed locally. The app
@@ -41,18 +45,21 @@ will list the system and user font directories.
 Debian/Ubuntu:
 
 ```sh
-sudo apt-get install gcc pkg-config libpng-dev libjpeg-dev libwebp-dev libexif-dev liblcms2-dev
+sudo apt-get install gcc pkg-config libpng-dev libjpeg-dev libwebp-dev libexif-dev liblcms2-dev libheif-dev libde265-0
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif)
 ./launch_app.sh
 ```
 
 Equivalent packages and commands apply on other Linux distributions. The
 launcher intentionally does not install packages or request administrator
-access.
+access. Some distributions package an older libheif; check with
+`pkg-config --modversion libheif` and build or install libheif 1.23.7 or newer
+with an HEVC decoder when the distribution version is too old. Depending on
+the distribution, the decoder may be shipped as a separate libheif plugin.
 
 ## Launch and optional shortcuts
 
@@ -71,10 +78,11 @@ line, and run `chmod +x ~/.local/share/applications/ascii-art.desktop`.
 
 It opens a browser on a loopback-only local server. If the browser does not open,
 copy the printed URL into it; the URL grants access to the current session, so
-do not share it. The app accepts PNG, JPEG, still WebP, and P6 PPM images by
+do not share it. The app accepts PNG, JPEG, still WebP, HEIC/HEIF, and P6 PPM images by
 file picker or drag-and-drop, validates them with the converter, and creates
 an independent original variant per image. It limits each upload to 50 MiB and
-50 million pixels. PPM images do not have browser thumbnails. Preview
+50 million pixels. PPM and HEIC/HEIF images do not have source thumbnails;
+generated ASCII page previews use the converter and do not require browser HEIF support. Preview
 orientation depends on browser support; the displayed effective dimensions
 and selected page orientation determine the intended conversion settings.
 Each variant has independent settings. Appearance uses Monochrome or Color output and
@@ -154,10 +162,16 @@ Run:
 ./ppm-ascii <input_image_file> <output_txt_file> <0/1> [--block-size N] [--charset balanced|measured | --characters CHARS] [--palette FILE] [--tone-map absolute|palette-range] [--invert] [--auto-orient] [--color-managed]
 
 `--auto-orient` applies EXIF orientation, including mirrored orientations, to
-JPEG, PNG eXIf, and WebP before scaling and glyph selection.
+JPEG, PNG eXIf, and WebP before scaling and glyph selection. For HEIF it
+applies container crop, rotation and mirror properties; container rotation or
+mirror takes precedence over EXIF orientation to avoid applying it twice.
 `--color-managed` converts supported embedded ICC profiles to sRGB before
 brightness and color matching. For PNG without an ICC profile it uses sRGB
-or gAMA metadata when present. Color conversion precedes alpha compositing
+or gAMA metadata when present. HEIF ICC profiles take precedence over NCLX;
+supported NCLX primaries are BT.709, BT.2020 and Display P3, with sRGB or
+BT.709 transfer curves and RGB, BT.709, BT.601 or BT.2020 non-constant-luminance
+matrices. Other NCLX values, including HDR transfer curves, are reported as
+unsupported when color management is enabled. Color conversion precedes alpha compositing
 over white. Untagged images keep their existing interpretation. Both options
 are off by default; P6 PPM has no such metadata.
 
@@ -426,6 +440,12 @@ JPEG supports grayscale, color, progressive, and CMYK/YCCK where libjpeg
 supports them. Lossy JPEG encoding may change pixel values.
 WebP supports still images, including alpha composited over white; animated
 WebP images are rejected. Lossy WebP encoding may change pixel values.
+HEIF supports HEVC-encoded still images and collections, selecting the designated
+primary still image. Sequence containers with a primary still image render that
+still image; sequences without a primary still image and AVIF are rejected.
+Transparent pixels are composited over white. Without auto-orientation, HEIF container transformations
+including crop are disabled, so stored dimensions may include encoded padding;
+with auto-orientation the reported dimensions match the cropped and oriented pixels.
 Without `--auto-orient` or `--color-managed`, pixels are rendered in stored
 orientation and sample space, without gamma correction. The same options work
 with `ascii_pdf.py --image`; they do not alter the PDF-page rasterization path.
@@ -446,7 +466,7 @@ storage. Interlaced PNG also uses a temporary raster on disk.
 Progressive and other multi-scan JPEGs may require memory proportional to the
 image size inside libjpeg. Allocation and temporary-storage failures are
 reported as errors. Input can be a FIFO; it is opened once and never rewound.
-WebP decoding currently stores the encoded data and decoded pixels in memory.
+WebP and HEIF decoding currently store the encoded data and decoded pixels in memory.
 The repository does not include a prebuilt executable.
 
 To add a format, implement a decoder that reads sequentially from the supplied
@@ -466,3 +486,8 @@ python3 -B -m unittest discover -s tests -v
 PDF tests are skipped if pypdf or the reference font is unavailable.
 Some error-path tests require Linux, /dev/full, or RLIMIT_AS and are skipped
 when their requirements are unavailable.
+The small HEIF fixtures are generated from project-created pixel patterns and
+metadata, not third-party images. Tests use the checked-in fixtures and do not
+require an HEVC encoder. To regenerate them, install `heif-enc` with HEVC and
+AV1 encoders (the fixtures were generated with libheif 1.23.7, x265 and AOM), then run
+`python3 -m tests.generate_heif_fixtures`.

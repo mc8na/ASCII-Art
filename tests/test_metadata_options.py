@@ -11,6 +11,7 @@ import zlib
 
 import ascii_conversion
 import ascii_pdf
+from tests.native_build import converter_flags
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,7 +92,7 @@ class MetadataImagePDFTests(unittest.TestCase):
         cls.converter = Path(cls.build.name) / "ppm-ascii"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.converter), str(ROOT / "ppm.c"),
-                        "-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2"],
+                        *converter_flags()],
                        check=True)
 
     def test_oriented_managed_image_matches_srgb_reference(self):

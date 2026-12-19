@@ -7,6 +7,7 @@ import threading
 import unittest
 import zlib
 from pathlib import Path
+from tests.native_build import converter_flags, pkg_config_flags
 
 try:
     import resource
@@ -116,19 +117,20 @@ class FormatTests(unittest.TestCase):
         cls.icc_generator = Path(cls.build.name) / "make-icc-profile"
         cls.icc_profile = Path(cls.build.name) / "native-test.icc"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), "-lpng", "-ljpeg",
-                        "-lwebpdemux", "-lwebp", "-llcms2", "-lexif"],
+                        "-O2", "-o", str(cls.exe), str(ROOT / "ppm.c"), *converter_flags()],
                        check=True)
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.generator), str(ROOT / "tests" / "make_jpeg.c"),
-                        "-ljpeg"], check=True)
+                        *(pkg_config_flags("libjpeg") or ["-ljpeg"])], check=True)
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.webp_generator),
-                        str(ROOT / "tests" / "make_webp.c"), "-lwebpmux", "-lwebp"],
+                        str(ROOT / "tests" / "make_webp.c"),
+                        *(pkg_config_flags("libwebpmux", "libwebp") or ["-lwebpmux", "-lwebp"])],
                        check=True)
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                         "-O2", "-o", str(cls.icc_generator),
-                        str(ROOT / "tests" / "make_icc_profile.c"), "-llcms2"], check=True)
+                        str(ROOT / "tests" / "make_icc_profile.c"),
+                        *(pkg_config_flags("lcms2") or ["-llcms2"])], check=True)
         subprocess.run([str(cls.icc_generator), str(cls.icc_profile)], check=True)
 
     def setUp(self):
@@ -155,6 +157,204 @@ class FormatTests(unittest.TestCase):
         result = self.convert()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), b"@@  \n")
+
+    def test_heif_content_primary_dimensions_and_sequence(self):
+        fixtures = ROOT / "tests/fixtures/heif"
+        for name, stored, oriented in (
+                ("collection.heic", b"64 64\n", b"4 2\n"),
+                ("rotated-alpha.heic", b"64 64\n", b"2 4\n"),
+                ("exif.heic", b"64 64\n", b"5 7\n")):
+            with self.subTest(name=name):
+                self.image.write_bytes((fixtures / name).read_bytes())
+                for options, expected in (((), stored), (("--auto-orient",), oriented)):
+                    result = self.dimensions(None, *options)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+        self.image.write_bytes((fixtures / "sequence.heic").read_bytes())
+        result = self.dimensions()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"64 64\n")
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sequence_output = self.output.read_bytes()
+        self.image.write_bytes((fixtures / "collection.heic").read_bytes())
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), sequence_output)
+        sequence = bytearray((fixtures / "sequence.heic").read_bytes())
+        primary = sequence.index(b"pitm")
+        self.assertEqual(sequence[primary + 8:primary + 10], b"\x00\x01")
+        sequence[primary + 8:primary + 10] = b"\x00\x00"
+        self.image.write_bytes(sequence)
+        result = self.dimensions()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+        sequence = bytearray((fixtures / "sequence.heic").read_bytes())
+        sequence[primary:primary + 4] = b"free"
+        self.image.write_bytes(sequence)
+        result = self.dimensions()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+        collection = bytearray((fixtures / "collection.heic").read_bytes())
+        primary = collection.index(b"pitm")
+        self.assertEqual(collection[primary + 8:primary + 10], b"\x00\x01")
+        collection[primary + 8:primary + 10] = b"\x00\x03"
+        self.image.write_bytes(collection)
+        result = self.dimensions(None, "--auto-orient")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"5 3\n")
+
+    def test_heif_pixels_orientation_and_transparency(self):
+        self.image.write_bytes((ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes())
+        colors = self.directory / "colors.ppm"
+        command = [str(self.exe), str(self.image), str(self.output), "0", "--auto-orient",
+                   "--color-managed", "--palette", str(ROOT / "character_palette.profile"),
+                   "--color-grid", str(colors)]
+        result = subprocess.run(command, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        heif_output = (self.output.read_bytes(), colors.read_bytes())
+        colors.unlink()
+        row = [bytes((255, 0, 0, 255)), bytes((0, 0, 0, 0)),
+               bytes((0, 255, 0, 255)), bytes((0, 0, 255, 255))]
+        self.image.write_bytes(png(2, 4, 8, 6, orient_rows([row, row], 6), srgb=True))
+        result = subprocess.run(command, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(heif_output, (self.output.read_bytes(), colors.read_bytes()))
+
+    def test_heif_exif_orientation_and_invalid_metadata(self):
+        fixture = (ROOT / "tests/fixtures/heif/exif-only.heic").read_bytes()
+        self.assertEqual(fixture.count(exif_orientation(1)), 1)
+        for orientation, dimensions in ((1, b"7 5\n"), (6, b"5 7\n"), (9, None)):
+            self.image.write_bytes(fixture.replace(exif_orientation(1), exif_orientation(orientation)))
+            result = self.dimensions(None, "--auto-orient")
+            if dimensions:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, dimensions)
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"Invalid HEIF EXIF orientation", result.stderr)
+                self.assertEqual(self.dimensions().returncode, 0)
+
+    def test_heif_container_and_exif_rotation_match(self):
+        fixtures = ROOT / "tests/fixtures/heif"
+        exif_only = (fixtures / "exif-only.heic").read_bytes().replace(
+            exif_orientation(1), exif_orientation(6))
+        results = []
+        colors = self.directory / "colors.ppm"
+        for data in ((fixtures / "exif.heic").read_bytes(), exif_only):
+            self.image.write_bytes(data)
+            result = subprocess.run([str(self.exe), str(self.image), str(self.output), "0",
+                                     "--auto-orient", "--palette",
+                                     str(ROOT / "character_palette.profile"),
+                                     "--color-grid", str(colors)], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results.append((self.output.read_bytes(), colors.read_bytes()))
+            colors.unlink()
+        self.assertEqual(results[0], results[1])
+
+    def test_heif_icc_profile_matches_png_and_changes_output(self):
+        row = [bytes((64, 80, 120, 255)), bytes((128, 64, 50, 128)),
+               bytes((32, 64, 128, 255)), bytes((100, 100, 100, 255))]
+        sources = ((ROOT / "tests/fixtures/heif/icc.heic").read_bytes(),
+                   png(4, 2, 8, 6, [row, row], icc_profile=self.icc_profile.read_bytes()))
+        colors = self.directory / "colors.ppm"
+        results = []
+        for data, managed in ((sources[0], True), (sources[1], True), (sources[0], False)):
+            self.image.write_bytes(data)
+            command = [str(self.exe), str(self.image), str(self.output), "0", "--auto-orient",
+                       "--palette", str(ROOT / "character_palette.profile"),
+                       "--color-grid", str(colors)]
+            if managed:
+                command.append("--color-managed")
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results.append((self.output.read_bytes(), colors.read_bytes()))
+            colors.unlink()
+        self.assertEqual(results[0], results[1])
+        self.assertNotEqual(results[0], results[2])
+
+    def test_heif_p3_nclx_matches_equivalent_icc_profile(self):
+        profile = self.directory / "p3.icc"
+        subprocess.run([str(self.icc_generator), str(profile), "p3-srgb"], check=True)
+        row = [bytes((64, 80, 120, 255)), bytes((128, 64, 50, 128)),
+               bytes((32, 64, 128, 255)), bytes((100, 100, 100, 255))]
+        sources = ((ROOT / "tests/fixtures/heif/p3.heic").read_bytes(),
+                   png(4, 2, 8, 6, [row, row], icc_profile=profile.read_bytes()))
+        colors = self.directory / "colors.ppm"
+        results = []
+        for data, managed in ((sources[0], True), (sources[1], True), (sources[0], False)):
+            self.image.write_bytes(data)
+            command = [str(self.exe), str(self.image), str(self.output), "0", "--auto-orient",
+                       "--palette", str(ROOT / "character_palette.profile"),
+                       "--color-grid", str(colors)]
+            if managed:
+                command.append("--color-managed")
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results.append((self.output.read_bytes(), colors.read_bytes()))
+            colors.unlink()
+        self.assertEqual(results[0], results[1])
+        self.assertNotEqual(results[0], results[2])
+
+    def test_heif_rejects_unsupported_color_and_corruption(self):
+        fixture = (ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes()
+        marker = fixture.index(b"nclx")
+        modified = bytearray(fixture)
+        modified[marker + 6:marker + 8] = (16).to_bytes(2, "big")
+        self.image.write_bytes(modified)
+        result = self.dimensions(None, "--color-managed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Unsupported HEIF color metadata", result.stderr)
+        self.assertEqual(self.dimensions().returncode, 0)
+        self.image.write_bytes(fixture[:80])
+        self.assertNotEqual(self.dimensions().returncode, 0)
+        oversized = bytearray(fixture)
+        ispe = oversized.index(b"ispe")
+        oversized[ispe + 8:ispe + 12] = (2**32 - 1).to_bytes(4, "big")
+        self.image.write_bytes(oversized)
+        self.assertNotEqual(self.dimensions().returncode, 0)
+        self.image.write_bytes((ROOT / "tests/fixtures/heif/unsupported.avif").read_bytes())
+        result = self.dimensions()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"HEVC is required", result.stderr)
+
+    def test_heif_malformed_icc_is_reported_only_when_managed(self):
+        fixture = bytearray((ROOT / "tests/fixtures/heif/icc.heic").read_bytes())
+        marker = fixture.index(b"prof")
+        fixture[marker + 4:marker + 12] = b"\0" * 8
+        self.image.write_bytes(fixture)
+        self.assertEqual(self.dimensions().returncode, 0)
+        result = self.dimensions(None, "--color-managed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"ICC profile", result.stderr)
+
+    def test_heif_fifo_input(self):
+        fifo = self.directory / "image.fifo"
+        os.mkfifo(fifo)
+        data = (ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes()
+        def write_image():
+            with fifo.open("wb") as stream:
+                stream.write(data)
+        writer = threading.Thread(target=write_image, daemon=True)
+        writer.start()
+        result = self.dimensions(fifo, "--auto-orient")
+        writer.join(timeout=10)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"2 4\n")
+
+    def test_heif_unavailable_decoder_reports_error(self):
+        exe = self.directory / "without-hevc"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-Dheif_have_decoder_for_format=mock_heif_have_decoder_for_format",
+                        "-o", str(exe), str(ROOT / "ppm.c"),
+                        str(ROOT / "tests/inject_no_heif_decoder.c"), *converter_flags()], check=True)
+        self.image.write_bytes((ROOT / "tests/fixtures/heif/rotated-alpha.heic").read_bytes())
+        result = subprocess.run([str(exe), str(self.image), str(self.output), "0"],
+                                capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"HEVC decoder for HEIF is unavailable", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_dimensions_for_supported_formats(self):
         self.image.write_bytes(png(3, 2, 8, 0, [[b"\0"] * 3] * 2))

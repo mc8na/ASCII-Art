@@ -506,7 +506,7 @@ async function request(path, options = {}) {
 }
 
 async function loadThumbnail(image) {
-  if (image.media_type === "image/x-portable-pixmap") return;
+  if (["image/x-portable-pixmap", "image/heif"].includes(image.media_type)) return;
   const response = await request(`/api/images/${image.id}/source`);
   thumbnails.set(image.id, URL.createObjectURL(await response.blob()));
 }
@@ -539,7 +539,8 @@ function renderImages() {
       thumb.alt = "";
       thumb.classList.toggle("unoriented", !image.variant.auto_orient);
     } else {
-      thumb.textContent = image.media_type === "image/x-portable-pixmap" ? "PPM" : "No preview";
+      thumb.textContent = image.media_type === "image/x-portable-pixmap" ? "PPM" :
+        image.media_type === "image/heif" ? "HEIF" : "No preview";
       thumb.setAttribute("aria-hidden", "true");
     }
     const text = document.createElement("span");
@@ -604,7 +605,8 @@ function render(options = {}) {
   $("preview").hidden = !src;
   $("preview-fallback").hidden = !!src;
   $("preview-fallback").textContent = image.media_type === "image/x-portable-pixmap" ?
-    "Preview unavailable for P6 PPM" : "Preview unavailable";
+    "Preview unavailable for P6 PPM" : image.media_type === "image/heif" ?
+      "Source thumbnail unavailable for HEIC/HEIF" : "Preview unavailable";
   if (src) {
     $("preview").src = src;
     $("preview").alt = `Preview of ${image.name}`;

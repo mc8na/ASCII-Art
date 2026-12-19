@@ -21,12 +21,20 @@
 #include <png.h>
 #include <webp/decode.h>
 #include <webp/demux.h>
+#include <libheif/heif.h>
+#include <libheif/heif_items.h>
+#include <libheif/heif_properties.h>
+#include <libheif/heif_sequences.h>
 #include <lcms2.h>
 #include <libexif/exif-data.h>
 #include <libexif/exif-entry.h>
 #include <libexif/exif-utils.h>
 
 #include "character_palette.h"
+
+#if LIBHEIF_NUMERIC_VERSION < ((1 << 24) | (23 << 16) | (7 << 8))
+#error "libheif 1.23.7 or newer is required"
+#endif
 
 #define PRINTABLE_ASCII_COUNT 95u
 
@@ -285,10 +293,8 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
         memset(color, 0, sizeof(*color));
     }
 
-    static bool startColorTransform(ColorTransform *color, const void *profile, size_t size)
+    static bool initializeColorTransform(ColorTransform *color)
     {
-        color->input = profile ? cmsOpenProfileFromMem(profile, (cmsUInt32Number)size) :
-                                 cmsCreate_sRGBProfile();
         color->output = cmsCreate_sRGBProfile();
         if (!color->input || !color->output) {
             fprintf(stderr, "Invalid embedded ICC profile\n");
@@ -311,6 +317,58 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
         }
         return true;
     }
+
+    static bool startColorTransform(ColorTransform *color, const void *profile, size_t size)
+    {
+        color->input = profile ? cmsOpenProfileFromMem(profile, (cmsUInt32Number)size) :
+                                 cmsCreate_sRGBProfile();
+        return initializeColorTransform(color);
+    }
+
+static bool startHEIFColorTransform(ColorTransform *color, const heif_color_profile_nclx *nclx)
+{
+    cmsCIExyY white = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE primaries;
+    if (nclx->color_primaries == 1) {
+        primaries = (cmsCIExyYTRIPLE){{0.640, 0.330, 1.0}, {0.300, 0.600, 1.0},
+                                     {0.150, 0.060, 1.0}};
+    } else if (nclx->color_primaries == 9) {
+        primaries = (cmsCIExyYTRIPLE){{0.708, 0.292, 1.0}, {0.170, 0.797, 1.0},
+                                     {0.131, 0.046, 1.0}};
+    } else if (nclx->color_primaries == 12) {
+        primaries = (cmsCIExyYTRIPLE){{0.680, 0.320, 1.0}, {0.265, 0.690, 1.0},
+                                     {0.150, 0.060, 1.0}};
+    } else {
+        fprintf(stderr, "Unsupported HEIF color metadata: color primaries\n");
+        return false;
+    }
+    cmsFloat64Number parameters[5];
+    if (nclx->transfer_characteristics == 13) {
+        cmsFloat64Number srgb[] = {2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045};
+        memcpy(parameters, srgb, sizeof(parameters));
+    } else if (nclx->transfer_characteristics == 1 || nclx->transfer_characteristics == 6) {
+        cmsFloat64Number bt709[] = {1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099,
+                                    1.0 / 4.5, 0.081};
+        memcpy(parameters, bt709, sizeof(parameters));
+    } else {
+        fprintf(stderr, "Unsupported HEIF color metadata: transfer characteristics\n");
+        return false;
+    }
+    if (nclx->matrix_coefficients != 0 && nclx->matrix_coefficients != 1 &&
+        nclx->matrix_coefficients != 6 && nclx->matrix_coefficients != 9) {
+        fprintf(stderr, "Unsupported HEIF color metadata: matrix coefficients\n");
+        return false;
+    }
+    cmsToneCurve *curve = cmsBuildParametricToneCurve(NULL, 4, parameters);
+    if (!curve) {
+        fprintf(stderr, "Unable to initialize HEIF color metadata\n");
+        return false;
+    }
+    cmsToneCurve *curves[] = {curve, curve, curve};
+    color->input = cmsCreateRGBProfile(&white, &primaries, curves);
+    cmsFreeToneCurve(curve);
+    return initializeColorTransform(color);
+}
 
     static void transformPixel8(const ColorTransform *color, uint32_t rgb[3])
     {
@@ -502,6 +560,7 @@ typedef bool (*Decoder)(FILE *, const char *, Image *, bool);
 static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 
 static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
 {
@@ -522,6 +581,10 @@ static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
                 goto decoded;
             }
         }
+    }
+    if (first != EOF) {
+        success = readHEIF(fp, filename, img, dimensionsOnly);
+        goto decoded;
     }
     reportImageReadError(fp, filename, "Invalid image format in");
 decoded:
@@ -1136,6 +1199,287 @@ cleanup:
         WebPFree(rgba);
     if (demux)
         WebPDemuxDelete(demux);
+    closeColorTransform(&color);
+    free(encoded);
+    return success;
+}
+
+static bool heifItemUsesHEVC(const heif_context *context, heif_item_id item,
+                             unsigned int depth, size_t *remaining)
+{
+    if (!*remaining)
+        return false;
+    --*remaining;
+    uint32_t type = heif_item_get_item_type(context, item);
+    if (type == heif_fourcc('h', 'v', 'c', '1'))
+        return true;
+    if (depth >= 64 || (type != heif_fourcc('g', 'r', 'i', 'd') &&
+                        type != heif_fourcc('i', 'd', 'e', 'n') &&
+                        type != heif_fourcc('i', 'o', 'v', 'l')))
+        return false;
+    bool found = false;
+    for (int index = 0; index < INT_MAX; ++index) {
+        uint32_t referenceType;
+        heif_item_id *references = NULL;
+        size_t count = heif_context_get_item_references(context, item, index,
+                                                         &referenceType, &references);
+        if (!count) {
+            if (references)
+                heif_release_item_references(context, &references);
+            break;
+        }
+        if (!references)
+            return false;
+        if (referenceType == heif_fourcc('d', 'i', 'm', 'g')) {
+            found = true;
+            for (size_t child = 0; child < count; ++child) {
+                if (!heifItemUsesHEVC(context, references[child], depth + 1, remaining)) {
+                    heif_release_item_references(context, &references);
+                    return false;
+                }
+            }
+        }
+        heif_release_item_references(context, &references);
+    }
+    return found;
+}
+
+static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
+{
+    unsigned char chunk[8192], *encoded = NULL, *metadata = NULL, *profile = NULL;
+    size_t size = 0, capacity = 0;
+    heif_context *context = NULL;
+    heif_image_handle *handle = NULL;
+    heif_image *decoded = NULL;
+    heif_decoding_options *options = NULL;
+    heif_color_profile_nclx *nclx = NULL;
+    ColorTransform color = {0};
+    bool success = false, hasICC = false;
+    struct heif_error error;
+
+    for (;;) {
+        size_t count = fread(chunk, 1, sizeof(chunk), fp);
+        if (count > SIZE_MAX - size) {
+            fprintf(stderr, "HEIF image is too large\n");
+            goto cleanup;
+        }
+        if (size + count > capacity) {
+            size_t next = capacity ? capacity : sizeof(chunk);
+            while (next < size + count) {
+                if (next > SIZE_MAX / 2) {
+                    next = size + count;
+                    break;
+                }
+                next *= 2;
+            }
+            unsigned char *larger = realloc(encoded, next);
+            if (!larger) {
+                fprintf(stderr, "Unable to allocate memory for HEIF image\n");
+                goto cleanup;
+            }
+            encoded = larger;
+            capacity = next;
+        }
+        if (count)
+            memcpy(encoded + size, chunk, count);
+        size += count;
+        if (count < sizeof(chunk)) {
+            if (ferror(fp)) {
+                reportImageReadError(fp, filename, "Error reading image");
+                goto cleanup;
+            }
+            if (feof(fp))
+                break;
+            if (!count) {
+                fprintf(stderr, "Error reading image '%s'\n", filename);
+                goto cleanup;
+            }
+        }
+    }
+    if (size < 12 || memcmp(encoded + 4, "ftyp", 4) != 0) {
+        fprintf(stderr, "Invalid image format in '%s'\n", filename);
+        goto cleanup;
+    }
+    context = heif_context_alloc();
+    if (!context) {
+        fprintf(stderr, "Unable to allocate HEIF decoder\n");
+        goto cleanup;
+    }
+    error = heif_context_read_from_memory_without_copy(context, encoded, size, NULL);
+    if (error.code != heif_error_Ok) {
+        fprintf(stderr, "Invalid HEIF image in '%s': %s\n", filename, error.message);
+        goto cleanup;
+    }
+    error = heif_context_get_primary_image_handle(context, &handle);
+    if (error.code != heif_error_Ok || !handle) {
+        if (heif_context_has_sequence(context)) {
+            fprintf(stderr, "HEIF sequence has no primary still image: '%s'\n", filename);
+        } else {
+            fprintf(stderr, "Unable to read HEIF primary still image: %s\n", error.message);
+        }
+        goto cleanup;
+    }
+    int numberOfItems = heif_context_get_number_of_items(context);
+    size_t remaining = numberOfItems > 0 ? (size_t)numberOfItems : 0;
+    if (!heifItemUsesHEVC(context, heif_image_handle_get_item_id(handle), 0, &remaining)) {
+        fprintf(stderr, "Unsupported HEIF codec; HEVC is required\n");
+        goto cleanup;
+    }
+    int width = img->autoOrient ? heif_image_handle_get_width(handle) :
+                                 heif_image_handle_get_ispe_width(handle);
+    int height = img->autoOrient ? heif_image_handle_get_height(handle) :
+                                  heif_image_handle_get_ispe_height(handle);
+    if (width <= 0 || height <= 0) {
+        fprintf(stderr, "Invalid HEIF image size\n");
+        goto cleanup;
+    }
+    img->width = (size_t)width;
+    img->height = (size_t)height;
+    img->maxValue = 255;
+    img->orientation = 1;
+    if (img->autoOrient) {
+        int count = heif_image_handle_get_number_of_metadata_blocks(handle, "Exif");
+        if (count > 1) {
+            fprintf(stderr, "Invalid HEIF EXIF orientation: multiple EXIF blocks\n");
+            goto cleanup;
+        }
+        if (count == 1) {
+            heif_item_id id;
+            if (heif_image_handle_get_list_of_metadata_block_IDs(handle, "Exif", &id, 1) != 1)
+                goto invalidExif;
+            size_t length = heif_image_handle_get_metadata_size(handle, id);
+            if (length < 4 || length > 16u * 1024u * 1024u)
+                goto invalidExif;
+            metadata = malloc(length);
+            if (!metadata) {
+                fprintf(stderr, "Unable to allocate HEIF EXIF metadata\n");
+                goto cleanup;
+            }
+            error = heif_image_handle_get_metadata(handle, id, metadata);
+            if (error.code != heif_error_Ok)
+                goto invalidExif;
+            size_t offset = ((size_t)metadata[0] << 24) | ((size_t)metadata[1] << 16) |
+                            ((size_t)metadata[2] << 8) | metadata[3];
+            if (offset > length - 4 ||
+                !exifOrientation(metadata + 4 + offset, length - 4 - offset,
+                                 &img->orientation))
+                goto invalidExif;
+        }
+        heif_item_id primary = heif_image_handle_get_item_id(handle);
+        if (heif_item_get_properties_of_type(context, primary,
+                heif_item_property_type_transform_rotation, NULL, 0) > 0 ||
+            heif_item_get_properties_of_type(context, primary,
+                heif_item_property_type_transform_mirror, NULL, 0) > 0)
+            img->orientation = 1;
+    }
+    if (img->colorManaged) {
+        size_t length = heif_image_handle_get_raw_color_profile_size(handle);
+        heif_color_profile_type profileType = heif_image_handle_get_color_profile_type(handle);
+        if (!length && (profileType == heif_color_profile_type_prof ||
+                        profileType == heif_color_profile_type_rICC)) {
+            fprintf(stderr, "Invalid HEIF ICC profile\n");
+            goto cleanup;
+        }
+        if (length) {
+            if (length > 64u * 1024u * 1024u) {
+                fprintf(stderr, "HEIF ICC profile is too large\n");
+                goto cleanup;
+            }
+            profile = malloc(length);
+            if (!profile) {
+                fprintf(stderr, "Unable to allocate HEIF ICC profile\n");
+                goto cleanup;
+            }
+            error = heif_image_handle_get_raw_color_profile(handle, profile);
+            if (error.code != heif_error_Ok || !startColorTransform(&color, profile, length)) {
+                fprintf(stderr, "Invalid HEIF ICC profile\n");
+                goto cleanup;
+            }
+            hasICC = true;
+        }
+        error = heif_image_handle_get_nclx_color_profile(handle, &nclx);
+        if (error.code != heif_error_Ok && error.code != heif_error_Color_profile_does_not_exist) {
+            fprintf(stderr, "Invalid HEIF color metadata: %s\n", error.message);
+            goto cleanup;
+        }
+        if (nclx && !hasICC && !startHEIFColorTransform(&color, nclx))
+            goto cleanup;
+    }
+    if (!prepareOrientation(img) || !validImageDimensions(img))
+        goto cleanup;
+    if (dimensionsOnly) {
+        success = true;
+        goto cleanup;
+    }
+    if (!heif_have_decoder_for_format(heif_compression_HEVC)) {
+        fprintf(stderr, "HEVC decoder for HEIF is unavailable\n");
+        goto cleanup;
+    }
+    options = heif_decoding_options_alloc();
+    if (!options) {
+        fprintf(stderr, "Unable to allocate HEIF decoding options\n");
+        goto cleanup;
+    }
+    options->ignore_transformations = !img->autoOrient;
+    options->strict_decoding = 1;
+    options->output_image_nclx_profile_passthrough = 1;
+    error = heif_decode_image(handle, &decoded, heif_colorspace_RGB,
+                              heif_chroma_interleaved_RGBA, options);
+    if (error.code != heif_error_Ok || !decoded) {
+        fprintf(stderr, "Unable to decode HEIF image '%s': %s\n", filename, error.message);
+        goto cleanup;
+    }
+    size_t stride = 0;
+    const uint8_t *pixels = heif_image_get_plane_readonly2(decoded, heif_channel_interleaved,
+                                                            &stride);
+    int decodedWidth = heif_image_get_width(decoded, heif_channel_interleaved);
+    int decodedHeight = heif_image_get_height(decoded, heif_channel_interleaved);
+    if (!pixels || decodedWidth <= 0 || decodedHeight <= 0 ||
+        (size_t)decodedWidth != img->sourceWidth || (size_t)decodedHeight != img->sourceHeight ||
+        img->sourceWidth > SIZE_MAX / 4 || stride < img->sourceWidth * 4 ||
+        img->sourceHeight > SIZE_MAX / stride) {
+        fprintf(stderr, "Invalid decoded HEIF image dimensions\n");
+        goto cleanup;
+    }
+    if (!startImage(img))
+        goto cleanup;
+    bool premultiplied = heif_image_is_premultiplied_alpha(decoded);
+    for (size_t y = 0; y < img->sourceHeight; ++y) {
+        for (size_t x = 0; x < img->sourceWidth; ++x) {
+            const uint8_t *pixel = pixels + y * stride + x * 4;
+            uint32_t alpha = pixel[3], rgb[3] = {pixel[0], pixel[1], pixel[2]};
+            if (premultiplied && alpha) {
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    rgb[channel] = (rgb[channel] * 255u + alpha / 2u) / alpha;
+                    if (rgb[channel] > 255)
+                        rgb[channel] = 255;
+                }
+            }
+            transformPixel8(&color, rgb);
+            for (size_t channel = 0; channel < 3; ++channel)
+                rgb[channel] = (rgb[channel] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            if (!stagePixelAt(img, x, y, rgb[0], rgb[1], rgb[2]))
+                goto cleanup;
+        }
+    }
+    success = true;
+    goto cleanup;
+
+invalidExif:
+    fprintf(stderr, "Invalid HEIF EXIF orientation\n");
+cleanup:
+    free(profile);
+    free(metadata);
+    if (nclx)
+        heif_nclx_color_profile_free(nclx);
+    if (options)
+        heif_decoding_options_free(options);
+    if (decoded)
+        heif_image_release(decoded);
+    if (handle)
+        heif_image_handle_release(handle);
+    if (context)
+        heif_context_free(context);
     closeColorTransform(&color);
     free(encoded);
     return success;
