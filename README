@@ -77,7 +77,25 @@ an independent original variant per image. It limits each upload to 50 MiB and
 50 million pixels. PPM images do not have browser thumbnails. Preview
 orientation depends on browser support; the displayed effective dimensions
 and selected page orientation determine the intended conversion settings.
-Each variant has independent settings; orientation changes save automatically.
+Each variant has independent settings. Appearance uses Monochrome or Color output and
+visible tonal treatments: monochrome emphasizes detail by default, preserves brightness,
+or stretches brightness for more contrast; color preserves color differences by default
+or matches source colors directly. Invert image colors affects only the source image.
+The app applies supported embedded ICC profiles and PNG color metadata by default, but
+it does not claim to correct untagged images.
+
+If a conversion identifies unsupported or malformed color metadata, the affected variant
+shows "Retry without color profile." This saved, reversible recovery disables color
+metadata application for preview and PDF jobs; it does not ignore unrelated conversion
+failures and may change color and brightness. Successful jobs are not rerun or overwritten.
+If EXIF orientation metadata is malformed, upload reports the orientation failure and
+offers "Use stored orientation". Turning that recovery off restores automatic orientation;
+ordinary corrupt or undecodable images remain upload failures.
+
+The local app always uses its palette cache in private session storage and cleans cache,
+text-grid, profile, preview, and temporary PDF artifacts with the session. The CLI's
+`--no-palette-cache` and cache location behavior are unchanged.
+
 Settings are organized into Appearance, Detail & Characters, Page & Font, and
 Advanced tabs; switching tabs preserves unsaved edits. Save settings becomes
 available when the current variant differs from its saved settings; unsaved edits
@@ -111,6 +129,14 @@ the server. If the process is interrupted, the next app launch cleans up
 verified inactive app sessions; active sessions and unrelated directories are
 left alone. Session images and settings are not retained after shutdown.
 This launcher uses POSIX file locking and is intended for macOS and Linux.
+
+The local app detects `ppm-ascii` automatically. To troubleshoot a missing or
+non-executable default converter, build it first or select an alternate executable
+with `ASCII_ART_CONVERTER=/absolute/path/to/ppm-ascii ./launch_app.sh --no-browser`,
+or start the server directly with `python3 local_app.py --converter /absolute/path/to/ppm-ascii --no-browser`.
+The server validates that the selected path is a regular executable file. Launcher
+and server startup require no converter UI field. The standalone CLI keeps its existing
+`--converter` option and defaults; these app options do not change CLI behavior.
 
 ## Local-service security
 

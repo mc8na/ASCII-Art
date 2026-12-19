@@ -1,6 +1,7 @@
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,22 @@ except ImportError:
     resource = None
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def address_space_limit_supported(limit_bytes):
+    if resource is None:
+        return False
+    code = (
+        "import resource; _, hard = resource.getrlimit(resource.RLIMIT_AS); "
+        "resource.setrlimit(resource.RLIMIT_AS, (int(__import__('os').environ['ASCII_TEST_AS_LIMIT']), hard))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "ASCII_TEST_AS_LIMIT": str(limit_bytes)},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
 
 
 def chunk(kind, data):
@@ -546,6 +563,8 @@ class FormatTests(unittest.TestCase):
     @unittest.skipUnless(resource is not None and hasattr(resource, "RLIMIT_AS"),
                          "requires RLIMIT_AS")
     def test_large_baseline_jpeg_under_memory_limit(self):
+        if not address_space_limit_supported(64 * 1024 * 1024):
+            self.skipTest("host cannot lower RLIMIT_AS on this platform")
         self.make_jpeg(width=4096, height=4096)
         def limit():
             resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024,) * 2)

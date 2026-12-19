@@ -53,7 +53,8 @@ function canonicalSettings(settings) {
   const pageSize = settings.page_size;
   return {
     color_aware: Boolean(settings.color_aware), invert: Boolean(settings.invert),
-    auto_orient: Boolean(settings.auto_orient), color_managed: Boolean(settings.color_managed),
+    auto_orient: Boolean(settings.auto_orient), use_stored_orientation: Boolean(settings.use_stored_orientation),
+    color_managed: Boolean(settings.color_managed), retry_without_color_profile: Boolean(settings.retry_without_color_profile),
     tone_map: String(settings.tone_map ?? ""), contrast: String(settings.contrast ?? ""),
     detail_mode: String(mode ?? ""), block_size: mode === "block" ? numberValue(settings.block_size) : null,
     font_size: mode === "font" ? numberValue(settings.font_size) : null,
@@ -80,10 +81,13 @@ function formSettingsForComparison() {
     return Number.isFinite(number) ? number : raw;
   };
   const mode = value("detail_mode"), charset = value("charset"), pageSize = value("page_size");
+  const treatment = $("tonal-treatment").value;
   return canonicalSettings({
-    color_aware: value("color_aware"), invert: value("invert"),
-    auto_orient: value("auto_orient"), color_managed: value("color_managed"),
-    tone_map: value("tone_map"), contrast: value("contrast"), detail_mode: mode,
+    color_aware: $("output-mode").value === "color", invert: $("invert").checked,
+    auto_orient: true, use_stored_orientation: $("use-stored-orientation").checked,
+    color_managed: true, retry_without_color_profile: $("retry-without-color-profile").checked,
+    tone_map: ["preserve-brightness", "increase-contrast", "match-source-colors"].includes(treatment) ? "absolute" : "palette-range",
+    contrast: treatment === "increase-contrast" ? "1" : "0", detail_mode: mode,
     block_size: mode === "block" ? numberValue("block_size") : null,
     font_size: mode === "font" ? numberValue("font_size") : null,
     charset, characters: charset === "custom" ? value("characters") : "",
@@ -92,7 +96,7 @@ function formSettingsForComparison() {
     page_height: pageSize === "custom" ? numberValue("page_height") : null,
     orientation_mode: document.querySelector('input[name="orientation"]:checked')?.value || "",
     margin: numberValue("margin"), leading_em: numberValue("leading_em"), dpi: numberValue("dpi"),
-    palette_cache: value("palette_cache"), converter: value("converter"), verbose: value("verbose"),
+    palette_cache: true, converter: currentVariant()?.settings?.converter || "", verbose: $("verbose").checked,
   });
 }
 
@@ -173,7 +177,7 @@ async function refreshAsciiPreviewStatus(image, variant, sequence) {
       showAsciiPreviewState(data.status);
       setTimeout(() => refreshAsciiPreviewStatus(image, variant, sequence), 900);
     } else if (data.status === "failed") {
-      asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: "failed", error: data.error });
+      asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: "failed", error: data.error, metadata_error: data.metadata_error });
       showAsciiPreviewState("failed", data.error);
     } else {
       asciiPreviewStates.set(variant.id, { settingsKey: previewSettingsKey(variant.settings), key: data.key, status: "empty" });
@@ -202,7 +206,7 @@ async function requestAsciiPreview(image, variant) {
     if (data.status === "ready") {
       await loadAsciiPreviewImage(image, variant, data.key, sequence);
     } else if (data.status === "failed") {
-      asciiPreviewStates.set(variant.id, { settingsKey, key: data.key, status: "failed", error: data.error });
+      asciiPreviewStates.set(variant.id, { settingsKey, key: data.key, status: "failed", error: data.error, metadata_error: data.metadata_error });
       showAsciiPreviewState("failed", data.error);
     } else {
       asciiPreviewStates.set(variant.id, { settingsKey, key: data.key, status: data.status });
@@ -680,13 +684,13 @@ function addUploadDetail(kind, text) {
 }
 
 const settingsFields = {
-  color_aware: "color-aware", invert: "invert", auto_orient: "auto-orient",
-  color_managed: "color-managed", tone_map: "tone-map", contrast: "contrast",
+  invert: "invert", use_stored_orientation: "use-stored-orientation",
+  retry_without_color_profile: "retry-without-color-profile",
   detail_mode: "detail-mode", block_size: "block-size", font_size: "font-size",
   charset: "charset", characters: "characters", font_path: "font-path",
   page_size: "page-size", page_width: "page-width", page_height: "page-height",
   margin: "margin", leading_em: "leading-em", dpi: "dpi",
-  palette_cache: "palette-cache", converter: "converter", verbose: "verbose",
+  verbose: "verbose",
 };
 
 function populateFonts(value) {
@@ -707,6 +711,30 @@ function populateFonts(value) {
   select.value = value || "";
 }
 
+function tonalTreatmentForSettings(settings) {
+  if (settings.color_aware) {
+    return settings.tone_map === "absolute" ? "match-source-colors" : "preserve-color-differences";
+  }
+  if (settings.tone_map === "absolute") {
+    return settings.contrast === "1" ? "increase-contrast" : "preserve-brightness";
+  }
+  return "emphasize-detail";
+}
+
+function applyTonalTreatmentToSettings(settings, treatment) {
+  const result = { ...settings };
+  const choices = {
+    "emphasize-detail": [false, "palette-range", "0"],
+    "preserve-brightness": [false, "absolute", "0"],
+    "increase-contrast": [false, "absolute", "1"],
+    "preserve-color-differences": [true, "palette-range", "0"],
+    "match-source-colors": [true, "absolute", "0"],
+  };
+  if (!choices[treatment]) throw fieldValidationError("Choose a valid tonal treatment.", "tonal-treatment");
+  [result.color_aware, result.tone_map, result.contrast] = choices[treatment];
+  return result;
+}
+
 function loadSettings(settings) {
   populateFonts(settings.font_path);
   for (const [key, id] of Object.entries(settingsFields)) {
@@ -714,6 +742,11 @@ function loadSettings(settings) {
     if (control.type === "checkbox") control.checked = settings[key];
     else control.value = settings[key] ?? "";
   }
+  $("output-mode").value = settings.color_aware ? "color" : "mono";
+  $("retry-without-color-profile").checked = Boolean(settings.retry_without_color_profile);
+  $("use-stored-orientation").checked = Boolean(settings.use_stored_orientation);
+  updateSettingsDisplay();
+  $("tonal-treatment").value = tonalTreatmentForSettings(settings);
   document.querySelector(`input[name="orientation"][value="${settings.orientation_mode}"]`).checked = true;
   $("settings-error").hidden = true;
   updateSettingsDisplay();
@@ -721,30 +754,51 @@ function loadSettings(settings) {
 }
 
 function updateSettingsDisplay() {
-  const color = $("color-aware").checked;
-  const stretch = $("contrast").value === "1";
-  $("contrast-stretch").disabled = color;
-  $("color-aware").disabled = stretch;
-  $("contrast-help").textContent = color ?
-    "Contrast 1 is unavailable with color-aware output because it stretches brightness rather than matching source colors." :
-    stretch ? "Color-aware is unavailable while contrast 1 is selected. Choose contrast 0 to enable it." :
-      "Contrast 1 stretches brightness; palette-range already stretches monochrome images.";
-  const range = $("tone-map").value === "palette-range";
+  const color = $("output-mode").value === "color";
+  const treatment = $("tonal-treatment").value;
+  const previousTreatment = treatment;
+  $("tonal-treatment").replaceChildren();
+  const choices = color ? [
+    ["preserve-color-differences", "Preserve color differences"],
+    ["match-source-colors", "Match source colors"],
+  ] : [
+    ["emphasize-detail", "Emphasize detail"],
+    ["preserve-brightness", "Preserve brightness"],
+    ["increase-contrast", "Increase contrast"],
+  ];
+  for (const [value, label] of choices) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    $("tonal-treatment").append(option);
+  }
+  const validPrevious = choices.some(([value]) => value === previousTreatment);
+  $("tonal-treatment").value = validPrevious ? previousTreatment : (color ? "preserve-color-differences" : "emphasize-detail");
+  const selectedTreatment = $("tonal-treatment").value;
   $("tone-help").textContent = color ?
-    (range ? "Palette range compresses RGB colors toward white to match available ink coverage; it does not stretch brightness." :
-      "Absolute matches source colors directly; dark or saturated colors may map to the same ink.") :
-    (range ? "Palette range maps image brightness across the selected characters; uniform images use absolute matching." :
-      "Absolute matches brightness directly; contrast 1 can stretch it first.");
+    (selectedTreatment === "preserve-color-differences" ?
+      "Lightens colors to accommodate the available character coverage." :
+      "Matches source colors directly. Dark or saturated colors may lose distinction.") :
+    (selectedTreatment === "emphasize-detail" ?
+      "Spreads image brightness across the available characters." :
+      selectedTreatment === "preserve-brightness" ?
+        "Matches source brightness directly." :
+        "Stretches the image brightness before matching it to available characters.");
+  const variant = currentVariant();
+  const previewState = variant ? asciiPreviewStates.get(variant.id) : null;
+  $("color-profile-recovery").hidden = !(previewState?.metadata_error === "color-profile" || variant?.settings?.retry_without_color_profile);
+  $("orientation-recovery").hidden = !(variant?.orientation_metadata_error || variant?.settings?.use_stored_orientation);
   $("block-field").hidden = $("detail-mode").value !== "block";
   $("font-size-field").hidden = $("detail-mode").value !== "font";
   $("characters-field").hidden = $("charset").value !== "custom";
   $("custom-page").hidden = $("page-size").value !== "custom";
   const image = images.find((item) => item.id === selected);
   if (!image) return;
-  const dimensions = image[$("auto-orient").checked ? "oriented_dimensions" : "stored_dimensions"];
+  const useStored = $("use-stored-orientation").checked;
+  const dimensions = useStored ? image.stored_dimensions : (image.oriented_dimensions || image.stored_dimensions);
   $("dimensions").textContent = `Effective image: ${dimensions[0]} × ${dimensions[1]} pixels`;
-  $("preview").classList.toggle("unoriented", !$("auto-orient").checked);
-  let orientation = document.querySelector('input[name="orientation"]:checked').value;
+  $("preview").classList.toggle("unoriented", useStored);
+  let orientation = document.querySelector('input[name="orientation"]:checked')?.value || "auto";
   if (orientation === "auto") orientation = dimensions[0] > dimensions[1] ? "landscape" : "portrait";
   $("effective-orientation").textContent = `Page: ${orientation}.`;
   let page = $("page-size").value === "Letter" ? [8.5, 11] :
@@ -828,10 +882,11 @@ function readSettings() {
     return n;
   };
   const mode = value("detail-mode"), charset = value("charset"), page = value("page-size");
-  const settings = {
-    color_aware: $("color-aware").checked, invert: $("invert").checked,
-    auto_orient: $("auto-orient").checked, color_managed: $("color-managed").checked,
-    tone_map: value("tone-map"), contrast: value("contrast"), detail_mode: mode,
+  let settings = {
+    color_aware: $("output-mode").value === "color", invert: $("invert").checked,
+    auto_orient: true, use_stored_orientation: $("use-stored-orientation").checked,
+    color_managed: true, retry_without_color_profile: $("retry-without-color-profile").checked,
+    tone_map: "palette-range", contrast: "0", detail_mode: mode,
     block_size: mode === "block" ? number("block-size", "Block size must be a positive whole number.", 1, Number.MAX_SAFE_INTEGER, true) : null,
     font_size: mode === "font" ? number("font-size", "Target font size must be greater than 0 and at most 1000 pt.", 0, 1000) : null,
     charset, characters: charset === "custom" ? value("characters") : "",
@@ -842,15 +897,14 @@ function readSettings() {
     margin: number("margin", "Margin must be a nonnegative number.", 0, Number.MAX_VALUE),
     leading_em: number("leading-em", "Line spacing must be greater than 0 and at most 10 em.", 0, 10, false, true),
     dpi: number("dpi", "Measurement DPI must be a whole number between 1 and 1200.", 1, 1200, true),
-    palette_cache: $("palette-cache").checked, converter: value("converter"), verbose: $("verbose").checked,
+    palette_cache: true, converter: currentVariant()?.settings?.converter || "", verbose: $("verbose").checked,
   };
-    if (settings.color_aware && settings.contrast === "1") throw fieldValidationError("Color-aware output cannot use contrast 1.", "contrast");
+  settings = applyTonalTreatmentToSettings(settings, $("tonal-treatment").value);
   if (charset === "custom" && (!settings.characters || [...settings.characters].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) > 126) ||
       new Set(settings.characters).size !== settings.characters.length)) throw fieldValidationError("Custom characters must be unique printable ASCII characters.", "characters");
     if (!settings.font_path) throw fieldValidationError("Choose a compatible local TrueType font.", "font-path");
   const dimensions = page === "Letter" ? [8.5, 11] : page === "A4" ? [210 / 25.4, 297 / 25.4] : [settings.page_width, settings.page_height];
     if (settings.margin * 2 >= Math.min(...dimensions)) throw fieldValidationError("Margins must leave usable space on the page.", "margin");
-    if (!settings.converter.trim()) throw fieldValidationError("Enter the converter executable path.", "converter");
   return settings;
 }
 
@@ -893,14 +947,14 @@ async function saveOrientation() {
   orientationSaving = true;
   updateSettingsState();
   renderImages();
-  const controls = document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker');
+  const controls = document.querySelectorAll('input[name="orientation"], #save-settings, #image-list button, #file-picker');
   controls.forEach((control) => { control.disabled = true; });
   try {
     const response = await request(`/api/images/${image.id}/orientation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        auto_orient: $("auto-orient").checked,
+        auto_orient: true,
         orientation_mode: document.querySelector('input[name="orientation"]:checked').value,
       }),
     });
@@ -913,13 +967,12 @@ async function saveOrientation() {
     const thumb = document.querySelector(`.image-item[data-image-id="${image.id}"] img`);
     if (thumb) thumb.classList.toggle("unoriented", !image.variant.auto_orient);
   } catch (error) {
-    $("auto-orient").checked = image.variant.auto_orient;
     document.querySelector(`input[name="orientation"][value="${image.variant.orientation_mode}"]`).checked = true;
     updateSettingsState();
     message(`${image.name}: unable to save orientation: ${error.message}`);
   } finally {
     orientationSaving = false;
-    document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker')
+    document.querySelectorAll('input[name="orientation"], #save-settings, #image-list button, #file-picker')
       .forEach((control) => { control.disabled = false; });
     updateSettingsDisplay();
     updateSettingsState();
@@ -1163,7 +1216,7 @@ drop.addEventListener("drop", (event) => addFiles(Array.from(event.dataTransfer.
 $("settings-form").addEventListener("submit", saveSettings);
 $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "font-file") return;
-  if (event.target.id === "auto-orient" || event.target.name === "orientation") return;
+  if (event.target.name === "orientation") return;
   updateSettingsState();
   $("settings-error").hidden = true;
   updateSettingsDisplay();
@@ -1172,7 +1225,7 @@ $("settings-form").addEventListener("change", (event) => {
   if (event.target.id === "font-file") return;
   $("settings-error").hidden = true;
   updateSettingsDisplay();
-  if (event.target.id === "auto-orient" || event.target.name === "orientation") saveOrientation();
+  if (event.target.name === "orientation") saveOrientation();
   else updateSettingsState();
 });
 $("font-file").addEventListener("change", uploadFont);

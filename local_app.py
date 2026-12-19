@@ -91,7 +91,9 @@ def local_fonts():
 def default_settings(converter, fonts):
     return {
         "color_aware": False, "invert": False, "auto_orient": True,
-        "color_managed": False, "tone_map": "palette-range", "contrast": "0",
+        "use_stored_orientation": False, "color_managed": True,
+        "retry_without_color_profile": False,
+        "tone_map": "palette-range", "contrast": "0",
         "detail_mode": "automatic", "block_size": None, "font_size": None,
         "charset": "balanced", "characters": "",
         "font_path": fonts[0]["path"] if fonts else "",
@@ -102,10 +104,66 @@ def default_settings(converter, fonts):
     }
 
 
+def tonal_treatment(color_aware, tone_map, contrast):
+    if color_aware:
+        if (tone_map, contrast) == ("palette-range", "0"):
+            return "preserve-color-differences"
+        if (tone_map, contrast) == ("absolute", "0"):
+            return "match-source-colors"
+    elif (tone_map, contrast) == ("palette-range", "0"):
+        return "emphasize-detail"
+    elif (tone_map, contrast) == ("absolute", "0"):
+        return "preserve-brightness"
+    elif (tone_map, contrast) == ("absolute", "1"):
+        return "increase-contrast"
+    raise ValueError("Invalid tonal treatment.")
+
+
+def apply_tonal_treatment(settings, treatment):
+    result = copy.deepcopy(settings)
+    choices = {
+        "emphasize-detail": (False, "palette-range", "0"),
+        "preserve-brightness": (False, "absolute", "0"),
+        "increase-contrast": (False, "absolute", "1"),
+        "preserve-color-differences": (True, "palette-range", "0"),
+        "match-source-colors": (True, "absolute", "0"),
+    }
+    if treatment not in choices:
+        raise ValueError("Invalid tonal treatment.")
+    color, tone_map, contrast = choices[treatment]
+    result["color_aware"] = color
+    result["tone_map"] = tone_map
+    result["contrast"] = contrast
+    return result
+
+
+def metadata_error_kind(detail):
+    text = detail.lower()
+    orientation_markers = (
+        "invalid png exif orientation", "invalid jpeg exif orientation",
+        "invalid webp exif orientation", "webp exif metadata is too large",
+        "exif metadata is too large",
+    )
+    if any(marker in text for marker in orientation_markers):
+        return "orientation"
+    color_markers = (
+        "invalid embedded icc profile", "unsupported icc profile",
+        "unable to initialize icc", "conflicting png srgb and chrm metadata",
+        "png chr m metadata", "png chrm metadata", "png chrom metadata", "png chr m",
+        "invalid png gamma metadata", "png chromaticities", "png iccp",
+        "unsupported jpeg icc", "invalid jpeg metadata", "invalid jpeg icc",
+        "webp icc profile is too large", "invalid webp icc",
+    )
+    if any(marker in text for marker in color_markers):
+        return "color-profile"
+    return None
+
+
 def validate_settings(settings, fonts):
     if not isinstance(settings, dict) or set(settings) != set(default_settings("", [])):
         raise ValueError("Invalid settings fields.")
-    for key in ("color_aware", "invert", "auto_orient", "color_managed", "palette_cache", "verbose"):
+    for key in ("color_aware", "invert", "auto_orient", "use_stored_orientation",
+                "color_managed", "retry_without_color_profile", "palette_cache", "verbose"):
         if type(settings[key]) is not bool:
             raise ValueError(f"{key} must be a checkbox value.")
     for key, choices in (
@@ -169,6 +227,10 @@ def validate_settings(settings, fonts):
     converter = settings["converter"]
     if not isinstance(converter, str) or not converter or not Path(converter).is_file() or not os.access(converter, os.X_OK):
         raise ValueError("Converter path must be an executable regular file.")
+    if settings["retry_without_color_profile"] and not settings["color_managed"]:
+        raise ValueError("Retry without color profile requires color management to be enabled.")
+    if not settings["palette_cache"]:
+        raise ValueError("The local app always uses the palette cache.")
 
 
 def open_lock(path, create=False):
@@ -315,9 +377,9 @@ def settings_to_pdf_command(settings, input_path, output_path, text_path, profil
         command.append("--invert")
     if settings["color_aware"]:
         command.append("--color-aware")
-    if settings["auto_orient"]:
+    if settings["auto_orient"] and not settings["use_stored_orientation"]:
         command.append("--auto-orient")
-    if settings["color_managed"]:
+    if settings["color_managed"] and not settings["retry_without_color_profile"]:
         command.append("--color-managed")
     if settings["leading_em"] is not None:
         command.extend(("--leading-em", str(settings["leading_em"])))
@@ -361,13 +423,25 @@ class ImageSession:
             stored = image_dimensions(self.converter, path)
             if stored[0] * stored[1] > MAX_PIXELS:
                 raise ValueError(f"Image exceeds the {MAX_PIXELS:,}-pixel intake limit.")
-            oriented = image_dimensions(self.converter, path, auto_orient=True)
+            orientation_metadata_error = False
+            try:
+                oriented = image_dimensions(self.converter, path, auto_orient=True)
+            except ValueError as exc:
+                kind = metadata_error_kind(str(exc))
+                if kind != "orientation":
+                    raise
+                orientation_metadata_error = True
+                oriented = stored
             env = os.environ.copy()
             env["TMPDIR"] = str(self.directory)
+            env["XDG_CACHE_HOME"] = str(self.directory / "palette-cache")
+            validation_command = [str(self.converter), str(path), str(validation), "0",
+                                  "--block-size", str(max(stored))]
+            if not orientation_metadata_error:
+                validation_command.append("--auto-orient")
             try:
                 result = subprocess.run(
-                    [str(self.converter), str(path), str(validation), "0",
-                     "--block-size", str(max(stored)), "--auto-orient"],
+                    validation_command,
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
                     timeout=120, env=env,
                 )
@@ -388,10 +462,15 @@ class ImageSession:
                 "status": "not generated",
                 "settings": default_settings(self.converter, self.fonts),
             }
+            variant["orientation_metadata_error"] = orientation_metadata_error
+            variant["settings"]["use_stored_orientation"] = orientation_metadata_error
+            variant["page_orientation"] = page_orientation(oriented)
             image = {
                 "id": image_id, "name": name, "media_type": kind,
                 "stored_dimensions": stored, "oriented_dimensions": oriented,
-                "effective_dimensions": oriented, "variants": [variant], "variant": variant,
+                "effective_dimensions": oriented,
+                "orientation_metadata_error": orientation_metadata_error,
+                "variants": [variant], "variant": variant,
                 "selected_variant": variant["id"],
             }
             with self.lock:
@@ -415,7 +494,8 @@ class ImageSession:
             variant["orientation_mode"] = orientation_mode
             variant["settings"]["auto_orient"] = auto_orient
             variant["settings"]["orientation_mode"] = orientation_mode
-            dimensions = image["oriented_dimensions" if auto_orient else "stored_dimensions"]
+            dimensions = (image["stored_dimensions"] if variant["settings"]["use_stored_orientation"]
+                          else image["oriented_dimensions" if auto_orient else "stored_dimensions"])
             image["effective_dimensions"] = dimensions
             variant["page_orientation"] = (
                 page_orientation(dimensions) if orientation_mode == "auto" else orientation_mode
@@ -432,7 +512,8 @@ class ImageSession:
             variant["settings"] = settings.copy()
             variant["auto_orient"] = settings["auto_orient"]
             variant["orientation_mode"] = settings["orientation_mode"]
-            dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+            dimensions = (image["stored_dimensions"] if settings["use_stored_orientation"]
+                          else image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"])
             image["effective_dimensions"] = dimensions
             variant["page_orientation"] = (
                 page_orientation(dimensions) if settings["orientation_mode"] == "auto"
@@ -465,7 +546,8 @@ class ImageSession:
                 variant["filename"] = safe_pdf_filename(f"{base}-variant-{number}")
             variant["destination"] = None
             variant["status"] = "not generated"
-            dimensions = image["oriented_dimensions" if variant["auto_orient"] else "stored_dimensions"]
+            dimensions = (image["stored_dimensions"] if variant["settings"]["use_stored_orientation"]
+                          else image["oriented_dimensions" if variant["auto_orient"] else "stored_dimensions"])
             variant["page_orientation"] = (
                 page_orientation(dimensions) if variant["orientation_mode"] == "auto"
                 else variant["orientation_mode"]
@@ -538,7 +620,8 @@ class ImageSession:
             variant["settings"] = copy.deepcopy(settings)
             variant["auto_orient"] = settings["auto_orient"]
             variant["orientation_mode"] = settings["orientation_mode"]
-            dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+            dimensions = (image["stored_dimensions"] if settings["use_stored_orientation"]
+                          else image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"])
             variant["page_orientation"] = (
                 page_orientation(dimensions) if settings["orientation_mode"] == "auto"
                 else settings["orientation_mode"]
@@ -554,13 +637,15 @@ class ImageSession:
                     variant["settings"] = copy.deepcopy(settings)
                     variant["auto_orient"] = settings["auto_orient"]
                     variant["orientation_mode"] = settings["orientation_mode"]
-                    dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
+                    dimensions = (image["stored_dimensions"] if settings["use_stored_orientation"]
+                                  else image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"])
                     variant["page_orientation"] = (
                         page_orientation(dimensions) if settings["orientation_mode"] == "auto"
                         else settings["orientation_mode"]
                     )
                 image["effective_dimensions"] = (
-                    image["oriented_dimensions"] if settings["auto_orient"]
+                    image["stored_dimensions"] if settings["use_stored_orientation"]
+                    else image["oriented_dimensions"] if settings["auto_orient"]
                     else image["stored_dimensions"]
                 )
             return json.loads(json.dumps(list(self.images.values())))
@@ -850,6 +935,9 @@ class ConversionQueue:
                 profile_path,
                 Path(settings["converter"]),
             )
+            process_env = os.environ.copy()
+            process_env["TMPDIR"] = str(work)
+            process_env["XDG_CACHE_HOME"] = str(self.session.directory / "palette-cache")
             process = subprocess.Popen(
                 command,
                 cwd=str(ROOT),
@@ -858,7 +946,7 @@ class ConversionQueue:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env={**os.environ, "TMPDIR": str(work)},
+                env=process_env,
             )
             with self.lock:
                 self.process = process
@@ -873,7 +961,10 @@ class ConversionQueue:
                 return
             if process.returncode != 0:
                 detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
-                self._set_status(job_id, "failed", detail[-8000:])
+                metadata_error = metadata_error_kind(detail)
+                self._set_status(job_id, "failed", detail[-8000:], warnings=[detail[-8000:]] if metadata_error else None)
+                if metadata_error:
+                    job["metadata_error"] = metadata_error
                 return
             if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
                 self._set_status(job_id, "failed", "Converter finished without producing a PDF.")
@@ -987,7 +1078,8 @@ class PreviewQueue:
             pending = self.pending.get(key)
         if pending is not None:
             return {"key": key, "status": pending["status"],
-                    "request_id": pending["request_id"], "error": pending["error"]}
+                    "request_id": pending["request_id"], "error": pending["error"],
+                    "metadata_error": pending.get("metadata_error")}
         return {"key": key, "status": "empty", "request_id": None, "error": ""}
 
     def request(self, image_id, variant_id):
@@ -1002,21 +1094,24 @@ class PreviewQueue:
                     del self.pending[key]
                 else:
                     return {"key": key, "status": pending["status"],
-                            "request_id": pending["request_id"], "error": pending["error"]}
+                            "request_id": pending["request_id"], "error": pending["error"],
+                            "metadata_error": pending.get("metadata_error")}
             request_id = secrets.token_hex(16)
             self.pending[key] = {"request_id": request_id, "status": "pending",
-                                 "error": "", "image_id": image_id, "variant_id": variant_id}
+                                 "error": "", "metadata_error": None,
+                                 "image_id": image_id, "variant_id": variant_id}
             if self.worker is None or not self.worker.is_alive():
                 self.worker = threading.Thread(target=self._run, daemon=True)
                 self.worker.start()
         return {"key": key, "status": "pending", "request_id": request_id, "error": ""}
 
-    def _set_result(self, key, status, error=""):
+    def _set_result(self, key, status, error="", metadata_error=None):
         with self.lock:
             pending = self.pending.get(key)
             if pending is not None:
                 pending["status"] = status
                 pending["error"] = error
+                pending["metadata_error"] = metadata_error
 
     def _run(self):
         while True:
@@ -1064,17 +1159,22 @@ class PreviewQueue:
                 profile_path,
                 Path(settings["converter"]),
             )
+            process_env = os.environ.copy()
+            process_env["TMPDIR"] = str(work)
+            process_env["XDG_CACHE_HOME"] = str(self.session.directory / "palette-cache")
             process = subprocess.Popen(
                 command, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
-                env={**os.environ, "TMPDIR": str(work)},
+                env=process_env,
             )
             with self.lock:
                 self.process = process
             stdout, stderr = process.communicate()
             if process.returncode:
                 detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
-                raise ValueError(detail[-8000:])
+                error = ValueError(detail[-8000:])
+                error.metadata_error = metadata_error_kind(detail)
+                raise error
             if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
                 raise ValueError("Converter finished without producing a PDF.")
             try:
@@ -1099,6 +1199,7 @@ class PreviewQueue:
             success_status = "ready"
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             result_error = str(exc)
+            metadata_error = getattr(exc, "metadata_error", None)
         finally:
             text_path.unlink(missing_ok=True)
             profile_path.unlink(missing_ok=True)
@@ -1106,7 +1207,8 @@ class PreviewQueue:
             with self.lock:
                 if self.process is process:
                     self.process = None
-            self._set_result(key, success_status, result_error)
+            self._set_result(key, success_status, result_error,
+                             metadata_error if success_status == "failed" else None)
 
     def shutdown(self):
         with self.lock:
@@ -1569,13 +1671,36 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(500, {"error": f"Local operation failed: {exc}"})
 
 
+def detect_converter(explicit=None):
+    candidates = []
+    override = explicit or os.environ.get("ASCII_ART_CONVERTER")
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+        return None
+    candidates.extend((ROOT / "ppm-ascii", Path("ppm-ascii")))
+    found = set()
+    for candidate in candidates:
+        path = candidate if candidate.is_absolute() else Path(shutil.which(str(candidate)) or candidate)
+        resolved = str(path.resolve())
+        if resolved in found:
+            continue
+        found.add(resolved)
+        if path.is_file() and os.access(path, os.X_OK):
+            return path.resolve()
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-browser", action="store_true", help="print the URL without opening a browser")
+    parser.add_argument("--converter", help="override the ppm-ascii executable")
     args = parser.parse_args()
-    converter = ROOT / "ppm-ascii"
-    if not converter.is_file() or not os.access(converter, os.X_OK):
-        print("Build the ppm-ascii converter first; see the build command in README.", file=sys.stderr)
+    converter = detect_converter(args.converter)
+    if converter is None:
+        print("The ppm-ascii converter could not be detected or is not executable.", file=sys.stderr)
+        print("Build it, set ASCII_ART_CONVERTER=/path/to/ppm-ascii, or run with --converter /path/to/ppm-ascii.", file=sys.stderr)
         return 1
     directory = None
     server = None

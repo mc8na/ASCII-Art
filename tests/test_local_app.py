@@ -1,3 +1,4 @@
+import copy
 import http.client
 import io
 import json
@@ -652,6 +653,110 @@ class LocalAppTests(unittest.TestCase):
         _, error = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 0, error)
         self.assertFalse(any(path.name.startswith("session-") for path in session_root.iterdir()))
+
+    def test_tonal_treatment_mappings_defaults_and_mode_transition(self):
+        settings = local_app.default_settings(self.converter, self.images.fonts)
+        self.assertFalse(settings["color_aware"])
+        self.assertTrue(settings["color_managed"])
+        self.assertTrue(settings["palette_cache"])
+        self.assertTrue(settings["auto_orient"])
+        self.assertEqual(local_app.tonal_treatment(False, "palette-range", "0"), "emphasize-detail")
+        self.assertEqual(local_app.tonal_treatment(False, "absolute", "0"), "preserve-brightness")
+        self.assertEqual(local_app.tonal_treatment(False, "absolute", "1"), "increase-contrast")
+        self.assertEqual(local_app.tonal_treatment(True, "palette-range", "0"), "preserve-color-differences")
+        self.assertEqual(local_app.tonal_treatment(True, "absolute", "0"), "match-source-colors")
+        for treatment, expected in (
+            ("emphasize-detail", (False, "palette-range", "0")),
+            ("preserve-brightness", (False, "absolute", "0")),
+            ("increase-contrast", (False, "absolute", "1")),
+            ("preserve-color-differences", (True, "palette-range", "0")),
+            ("match-source-colors", (True, "absolute", "0")),
+        ):
+            with self.subTest(treatment=treatment):
+                changed = local_app.apply_tonal_treatment(settings, treatment)
+                self.assertEqual(
+                    (changed["color_aware"], changed["tone_map"], changed["contrast"]),
+                    expected,
+                )
+        color = local_app.apply_tonal_treatment(settings, "preserve-color-differences")
+        monochrome = local_app.apply_tonal_treatment(color, "emphasize-detail")
+        self.assertFalse(monochrome["color_aware"])
+        self.assertEqual(monochrome["contrast"], "0")
+
+    def test_metadata_classifier_is_specific_and_recovery_is_saved(self):
+        self.assertEqual(local_app.metadata_error_kind("Invalid PNG EXIF orientation"), "orientation")
+        self.assertEqual(local_app.metadata_error_kind("Invalid embedded ICC profile"), "color-profile")
+        self.assertEqual(local_app.metadata_error_kind("Conflicting PNG sRGB and cHRM metadata"), "color-profile")
+        self.assertEqual(local_app.metadata_error_kind("Unsupported JPEG ICC profile"), "color-profile")
+        self.assertIsNone(local_app.metadata_error_kind("Converter executable unavailable"))
+        self.assertIsNone(local_app.metadata_error_kind("Target font size cannot fit"))
+
+        image = self.add(png(3, 2))
+        settings = copy.deepcopy(image["variant"]["settings"])
+        settings["retry_without_color_profile"] = True
+        updated = self.images.update_variant_settings(image["id"], image["variant"]["id"], settings)
+        variant = updated["variant"]
+        self.assertTrue(variant["settings"]["retry_without_color_profile"])
+        duplicate = self.images.duplicate_variant(image["id"], variant["id"])
+        copy_variant = next(item for item in duplicate["variants"] if item["name"] != "Original")
+        self.assertTrue(copy_variant["settings"]["retry_without_color_profile"])
+        reversed_settings = copy.deepcopy(settings)
+        reversed_settings["retry_without_color_profile"] = False
+        reversed_image = self.images.update_variant_settings(image["id"], variant["id"], reversed_settings)
+        self.assertFalse(reversed_image["variant"]["settings"]["retry_without_color_profile"])
+
+    def test_preview_cache_and_orientation_recovery_are_variant_specific(self):
+        image = self.add(png(3, 2))
+        variant = image["variant"]
+        preview = local_app.PreviewQueue(self.images)
+        first_settings = copy.deepcopy(variant["settings"])
+        _image, _variant, normal_key = preview.key_for(image["id"], variant["id"])
+
+        first_settings["retry_without_color_profile"] = True
+        updated = self.images.update_variant_settings(image["id"], variant["id"], first_settings)
+        changed_variant = updated["variant"]
+        _image, _variant, recovered_key = preview.key_for(image["id"], changed_variant["id"])
+        self.assertNotEqual(normal_key, recovered_key)
+
+        first_settings["retry_without_color_profile"] = False
+        first_settings["use_stored_orientation"] = True
+        stored = self.images.update_variant_settings(image["id"], variant["id"], first_settings)
+        stored_variant = stored["variant"]
+        self.assertEqual(stored_variant["page_orientation"], "landscape")
+        self.assertTrue(stored_variant["settings"]["use_stored_orientation"])
+
+    def test_converter_detection_and_override_validation(self):
+        executable = Path(self.temp.name) / "detected-converter"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        self.assertEqual(local_app.detect_converter(str(executable)), executable.resolve())
+
+        missing = Path(self.temp.name) / "missing-converter"
+        self.assertIsNone(local_app.detect_converter(str(missing)))
+        non_executable = Path(self.temp.name) / "non-executable-converter"
+        non_executable.write_text("not executable")
+        non_executable.chmod(0o644)
+        self.assertIsNone(local_app.detect_converter(str(non_executable)))
+
+        with mock.patch.dict(os.environ, {"ASCII_ART_CONVERTER": str(executable)}):
+            self.assertEqual(local_app.detect_converter(), executable.resolve())
+
+    def test_frontend_simplification_contract(self):
+        html = (ROOT / "web" / "index.html").read_text()
+        app = (ROOT / "web" / "app.js").read_text()
+        for label in (
+            "Monochrome", "Color", "Tonal treatment",
+            "Invert image colors", "Retry without color profile", "Use stored orientation",
+            "Character measurement resolution", "All printable ASCII characters", "Maximum detail",
+        ):
+            self.assertIn(label, html)
+        self.assertIn("Emphasize detail", app)
+        self.assertIn("preserve-color-differences", app)
+        self.assertIn("match-source-colors", app)
+        self.assertIn("increase-contrast", app)
+        self.assertNotIn('id="color-managed"', html)
+        self.assertNotIn('id="palette-cache"', html)
+        self.assertNotIn('id="converter"', html)
 
 
 if __name__ == "__main__":

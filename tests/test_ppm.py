@@ -18,6 +18,22 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def address_space_limit_supported(limit_bytes):
+    if resource is None:
+        return False
+    code = (
+        "import resource; _, hard = resource.getrlimit(resource.RLIMIT_AS); "
+        "resource.setrlimit(resource.RLIMIT_AS, (int(__import__('os').environ['ASCII_TEST_AS_LIMIT']), hard))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "ASCII_TEST_AS_LIMIT": str(limit_bytes)},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
 class PPMCLITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -350,6 +366,8 @@ class PPMCLITests(unittest.TestCase):
 
     @unittest.skipUnless(resource and hasattr(resource, "RLIMIT_AS"), "requires RLIMIT_AS")
     def test_large_image_uses_bounded_memory(self):
+        if not address_space_limit_supported(32 * 1024 * 1024):
+            self.skipTest("host cannot lower RLIMIT_AS on this platform")
         image = self.directory / "large.ppm"
         width = height = 4096
         with image.open("wb") as stream:

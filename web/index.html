@@ -93,18 +93,20 @@
             <div id="panel-appearance" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-appearance" tabindex="0">
             <fieldset>
               <legend>Appearance</legend>
-              <label class="check"><input id="color-aware" type="checkbox"><span><strong>Color-aware</strong><small>Use colored ink to approximate the source colors.</small></span></label>
-              <label class="check"><input id="invert" type="checkbox"><span><strong>Invert</strong><small>Convert a negative of the source image.</small></span></label>
-              <label class="check"><input id="auto-orient" type="checkbox"><span><strong>Auto-orient image</strong><small>Apply the image's orientation metadata.</small></span></label>
-              <label class="check"><input id="color-managed" type="checkbox"><span><strong>Color-managed</strong><small>Convert supported embedded color profiles to sRGB.</small></span></label>
-              <label class="field" for="tone-map">Tone map
-                <select id="tone-map"><option value="palette-range">Palette range</option><option value="absolute">Absolute</option></select>
+              <label class="field" for="output-mode">Output
+                <select id="output-mode"><option value="mono">Monochrome</option><option value="color">Color</option></select>
+              </label>
+              <label class="field" for="tonal-treatment">Tonal treatment
+                <select id="tonal-treatment"></select>
               </label>
               <p id="tone-help" class="muted"></p>
-              <label class="field" for="contrast">Contrast
-                <select id="contrast"><option value="0">0 · No extra stretch</option><option id="contrast-stretch" value="1">1 · Stretch brightness</option></select>
-              </label>
-              <p id="contrast-help" class="muted">Contrast 1 stretches brightness; palette-range already stretches monochrome images.</p>
+              <label class="check"><input id="invert" type="checkbox"><span><strong>Invert image colors</strong><small>Invert the source image. This does not invert the PDF page or margins.</small></span></label>
+              <div id="color-profile-recovery" hidden>
+                <label class="check"><input id="retry-without-color-profile" type="checkbox"><span><strong>Retry without color profile</strong><small>Ignore unsupported or conflicting color metadata. Color and brightness may change.</small></span></label>
+              </div>
+              <div id="orientation-recovery" hidden>
+                <label class="check"><input id="use-stored-orientation" type="checkbox"><span><strong>Use stored orientation</strong><small>Ignore orientation metadata and use the image's stored dimensions. Turn this off to restore automatic orientation.</small></span></label>
+              </div>
             </fieldset>
             </div>
             <div id="panel-detail" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-detail" tabindex="0" hidden>
@@ -112,7 +114,7 @@
               <legend>Detail</legend>
               <p class="muted">Choose one method for balancing detail and readable character size.</p>
               <label class="field" for="detail-mode">Detail method
-                <select id="detail-mode"><option value="automatic">Automatic · retain maximum detail</option><option value="block">Block size</option><option value="font">Target font size</option></select>
+                <select id="detail-mode"><option value="automatic">Maximum detail</option><option value="block">Block size</option><option value="font">Target font size</option></select>
               </label>
               <label id="block-field" class="field" for="block-size" hidden>Block size in pixels
                 <input id="block-size" type="number" min="1" step="1" inputmode="numeric">
@@ -120,14 +122,14 @@
               </label>
               <label id="font-size-field" class="field" for="font-size" hidden>Target font size in points
                 <input id="font-size" type="number" min="0" max="1000" step="any">
-                <small>Automatically reduce detail until characters fit at this size.</small>
+                <small>Target size, not a minimum: detail is reduced to fit at this size, and conversion can fail if it cannot fit.</small>
               </label>
             </fieldset>
             <fieldset>
               <legend>Characters</legend>
               <label class="field" for="charset">Character set
-                <select id="charset"><option value="balanced">Balanced</option><option value="measured">All measured</option><option value="custom">Custom</option></select>
-                <small>Balanced uses an evenly spaced subset; all measured uses all printable ASCII.</small>
+                <select id="charset"><option value="balanced">Balanced</option><option value="measured">All printable ASCII characters</option><option value="custom">Custom</option></select>
+                <small>Balanced uses an evenly spaced subset; All printable ASCII characters uses every measured printable character.</small>
               </label>
               <label id="characters-field" class="field" for="characters" hidden>Custom characters
                 <input id="characters" type="text" maxlength="95" autocomplete="off">
@@ -166,10 +168,6 @@
                 <input id="margin" type="number" min="0" step="any">
                 <small>Leave blank space around all four sides.</small>
               </label>
-              <label class="field" for="leading-em">Line spacing (em, optional)
-                <input id="leading-em" type="number" min="0" max="10" step="any" placeholder="Use font metrics">
-                <small>Leave blank to use the font's vertical metrics.</small>
-              </label>
               <div class="layout-preview">
                 <svg id="page-illustration" viewBox="0 0 220 220" role="img" aria-labelledby="layout-caption">
                   <rect id="page-outline" class="page-outline"></rect>
@@ -182,14 +180,13 @@
             <div id="panel-advanced" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-advanced" tabindex="0" hidden>
             <fieldset>
               <legend>Advanced</legend>
-              <label class="field" for="dpi">Measurement DPI
+              <label class="field" for="dpi">Character measurement resolution
                 <input id="dpi" type="number" min="1" max="1200" step="1">
-                <small>Resolution used to measure character darkness.</small>
+                <small>Measures glyph darkness. This is not the PDF export resolution.</small>
               </label>
-              <label class="check"><input id="palette-cache" type="checkbox"><span><strong>Use palette cache</strong><small>Reuse measured font palettes within this session.</small></span></label>
-              <label class="field" for="converter">Converter path
-                <input id="converter" type="text" autocomplete="off">
-                <small>Path to the executable ppm-ascii converter.</small>
+              <label class="field" for="leading-em">Line spacing (em, optional)
+                <input id="leading-em" type="number" min="0" max="10" step="any" placeholder="Use font metrics">
+                <small>Leave blank to use the font's vertical metrics.</small>
               </label>
               <label class="check"><input id="verbose" type="checkbox"><span><strong>Diagnostic output</strong><small>Report cache and conversion details during PDF generation.</small></span></label>
             </fieldset>
