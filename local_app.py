@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 import webbrowser
@@ -266,6 +268,62 @@ def safe_pdf_filename(name):
     if stem in (".", ".."):
         raise ValueError("Filename is not allowed.")
     return stem + ".pdf"
+
+
+def effective_page_size(settings, orientation):
+    if settings["page_size"] == "Letter":
+        width, height = 8.5, 11.0
+    elif settings["page_size"] == "A4":
+        width, height = 210 / 25.4, 297 / 25.4
+    else:
+        width, height = settings["page_width"], settings["page_height"]
+    if orientation == "landscape":
+        width, height = height, width
+    return width, height
+
+
+def settings_to_pdf_command(settings, input_path, output_path, text_path, profile_path,
+                            converter):
+    command = [
+        sys.executable, str(ROOT / "ascii_pdf.py"),
+        str(input_path), str(output_path),
+        "--image", "--font", settings["font_path"],
+        "--margin", str(settings["margin"]),
+        "--dpi", str(settings["dpi"]),
+        "--contrast", settings["contrast"],
+        "--converter", str(converter),
+        "--text-output", str(text_path),
+        "--profile-output", str(profile_path),
+    ]
+    orientation = settings["_effective_orientation"]
+    width, height = effective_page_size(settings, orientation)
+    command.extend(("--page-size", f"{width:g}x{height:g}"))
+    if settings["detail_mode"] == "block":
+        command.extend(("--block-size", str(settings["block_size"])))
+    elif settings["detail_mode"] == "font":
+        command.extend(("--font-size", str(settings["font_size"])))
+    if settings["charset"] == "measured":
+        command.extend(("--charset", "measured"))
+    elif settings["charset"] == "balanced":
+        command.extend(("--charset", "balanced"))
+    else:
+        command.extend(("--characters", settings["characters"]))
+    command.extend(("--tone-map", settings["tone_map"]))
+    if settings["invert"]:
+        command.append("--invert")
+    if settings["color_aware"]:
+        command.append("--color-aware")
+    if settings["auto_orient"]:
+        command.append("--auto-orient")
+    if settings["color_managed"]:
+        command.append("--color-managed")
+    if settings["leading_em"] is not None:
+        command.extend(("--leading-em", str(settings["leading_em"])))
+    if not settings["palette_cache"]:
+        command.append("--no-palette-cache")
+    if settings["verbose"]:
+        command.append("--verbose")
+    return command
 
 
 class ImageSession:
@@ -627,12 +685,252 @@ class ImageSession:
             return json.loads(json.dumps(list(self.images.values())))
 
 
+class ConversionQueue:
+    def __init__(self, session):
+        self.session = session
+        self.lock = threading.Lock()
+        self.jobs = {}
+        self.order = []
+        self.process = None
+        self.worker = None
+
+    def snapshot(self):
+        with self.lock:
+            return [dict(job) for job in (self.jobs[job_id] for job_id in self.order)]
+
+    def start(self, policy="ask"):
+        if policy not in ("ask", "replace", "rename", "skip"):
+            raise ValueError("Choose replace, rename, or skip for filename conflicts.")
+        report = self.session.collision_report(policy)
+        used = set()
+        jobs = []
+        for image in self.session.list_images():
+            for variant in image["variants"]:
+                conflict = any(
+                    item["image_id"] == image["id"] and item["variant_id"] == variant["id"]
+                    for item in report["conflicts"]
+                )
+                if conflict and policy == "skip":
+                    continue
+                filename = safe_pdf_filename(variant["filename"])
+                destination = variant["destination"] or self.session.batch_destination
+                location = destination["folder"] if destination["mode"] == "folder" else "browser"
+                location_key = str(location).lower()
+                if conflict and policy == "rename":
+                    stem = Path(filename).stem
+                    suffix = 2
+                    while ((location_key, filename.lower()) in used or
+                           (destination["mode"] == "folder" and
+                            (Path(destination["folder"]) / filename).exists())):
+                        filename = safe_pdf_filename(f"{stem}-{suffix}")
+                        suffix += 1
+                else:
+                    filename_key = (location_key, filename.lower())
+                    if filename_key in used:
+                        if policy == "replace":
+                            filename = filename
+                        else:
+                            stem = Path(filename).stem
+                            suffix = 2
+                            while (location_key, filename.lower()) in used:
+                                filename = safe_pdf_filename(f"{stem}-{suffix}")
+                                suffix += 1
+                used.add((location_key, filename.lower()))
+                job_id = secrets.token_hex(16)
+                jobs.append({
+                    "id": job_id,
+                    "image_id": image["id"],
+                    "variant_id": variant["id"],
+                    "filename": filename,
+                    "destination": copy.deepcopy(destination),
+                    "status": "queued",
+                    "message": "",
+                    "output": None,
+                    "replace": policy == "replace",
+                    "warnings": [],
+                })
+        if not jobs:
+            raise ValueError("No jobs to generate.")
+        with self.lock:
+            for job in jobs:
+                self.jobs[job["id"]] = job
+                self.order.append(job["id"])
+            if self.worker is None or not self.worker.is_alive():
+                self.worker = threading.Thread(target=self._run, daemon=True)
+                self.worker.start()
+        return [job["id"] for job in jobs]
+
+    def cancel(self, job_id):
+        process = None
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                raise KeyError("Job not found.")
+            if job["status"] == "queued":
+                job["status"] = "canceled"
+                job["message"] = "Canceled before conversion started."
+            elif job["status"] == "running":
+                job["status"] = "cancel_requested"
+                job["message"] = "Cancellation requested."
+                process = self.process
+            else:
+                process = None
+        if process is not None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        return dict(job)
+
+    def cancel_all(self):
+        with self.lock:
+            job_ids = list(self.order)
+        for job_id in job_ids:
+            if self.jobs[job_id]["status"] in ("queued", "running"):
+                self.cancel(job_id)
+        return self.snapshot()
+
+    def _set_status(self, job_id, status, message="", output=None, warnings=None):
+        with self.lock:
+            job = self.jobs[job_id]
+            job["status"] = status
+            job["message"] = message
+            if output is not None:
+                job["output"] = output
+            if warnings is not None:
+                job["warnings"] = warnings
+
+    def _run(self):
+        while True:
+            next_job = None
+            with self.lock:
+                for job_id in self.order:
+                    if self.jobs[job_id]["status"] == "queued":
+                        next_job = self.jobs[job_id]
+                        break
+            if next_job is None:
+                return
+            self._convert(next_job)
+
+    def _convert(self, job):
+        job_id = job["id"]
+        image = self.session.get(job["image_id"])
+        if image is None:
+            self._set_status(job_id, "failed", "Source image no longer exists.")
+            return
+        variant = next(
+            (item for item in image["variants"] if item["id"] == job["variant_id"]),
+            None,
+        )
+        if variant is None:
+            self._set_status(job_id, "failed", "Variant no longer exists.")
+            return
+        with self.lock:
+            if job["status"] != "queued":
+                return
+            job["status"] = "running"
+            job["message"] = "Converting..."
+        work = Path(tempfile.mkdtemp(prefix="ascii-job-", dir=self.session.directory))
+        staged_pdf = work / "result.pdf"
+        text_path = work / "result.txt"
+        profile_path = work / "result.profile"
+        process = None
+        try:
+            settings = copy.deepcopy(variant["settings"])
+            settings["_effective_orientation"] = variant["page_orientation"]
+            command = settings_to_pdf_command(
+                settings,
+                self.session.directory / f"{image['id']}.image",
+                staged_pdf,
+                text_path,
+                profile_path,
+                Path(settings["converter"]),
+            )
+            process = subprocess.Popen(
+                command,
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "TMPDIR": str(work)},
+            )
+            with self.lock:
+                self.process = process
+            stdout, stderr = process.communicate()
+            with self.lock:
+                if job["status"] == "cancel_requested":
+                    process_status = "cancel_requested"
+                else:
+                    process_status = None
+            if process_status:
+                self._set_status(job_id, "canceled", "Canceled during conversion.")
+                return
+            if process.returncode != 0:
+                detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
+                self._set_status(job_id, "failed", detail[-8000:])
+                return
+            if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
+                self._set_status(job_id, "failed", "Converter finished without producing a PDF.")
+                return
+
+            destination = job["destination"]
+            if destination["mode"] == "folder":
+                with self.lock:
+                    canceled_before_publish = job["status"] == "cancel_requested"
+                if canceled_before_publish:
+                    self._set_status(job_id, "canceled", "Canceled before PDF publication.")
+                    return
+                folder = self.session.validate_folder(destination["folder"])
+                target = folder / job["filename"]
+                if target.exists():
+                    if target.is_symlink():
+                        raise ValueError("Refusing to publish over a symbolic link.")
+                    if not job["replace"]:
+                        raise ValueError(
+                            f"{job['filename']} appeared after the conflict check. "
+                            "Generation stopped; resolve the collision before retrying."
+                        )
+                os.replace(staged_pdf, target)
+                result_path = str(target)
+            else:
+                finals = self.session.directory / "final"
+                finals.mkdir(mode=0o700, exist_ok=True)
+                final = finals / f"{job_id}.pdf"
+                os.replace(staged_pdf, final)
+                result_path = str(final)
+            warnings = [line for line in stderr.splitlines() if line.strip()]
+            with self.lock:
+                cancellation_arrived = job["status"] == "cancel_requested"
+            success_message = (
+                "PDF published successfully after cancellation arrived during publication."
+                if cancellation_arrived else "PDF generated successfully."
+            )
+            self._set_status(
+                job_id, "completed", success_message,
+                output=result_path, warnings=warnings,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            status = "canceled" if job["status"] == "cancel_requested" else "failed"
+            message = "Canceled during conversion." if status == "canceled" else str(exc)
+            self._set_status(job_id, status, message)
+        finally:
+            text_path.unlink(missing_ok=True)
+            profile_path.unlink(missing_ok=True)
+            shutil.rmtree(work, ignore_errors=True)
+            with self.lock:
+                if self.process is process:
+                    self.process = None
+
+
 class AppServer(ThreadingHTTPServer):
     daemon_threads = False
 
     def __init__(self, session):
         super().__init__(("127.0.0.1", 0), Handler)
         self.session = session
+        self.queue = ConversionQueue(session)
         self.token = secrets.token_urlsafe(32)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
@@ -647,7 +945,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def respond(self, status, body, content_type="application/json; charset=utf-8"):
+    def respond(self, status, body, content_type="application/json; charset=utf-8", extra_headers=None):
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -659,6 +957,8 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'none'; script-src 'self'; style-src 'self'; "
                          "img-src 'self' blob:; connect-src 'self'; "
                          "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -712,6 +1012,80 @@ class Handler(BaseHTTPRequestHandler):
                 return
             policy = unquote(self.path.partition("?")[2].partition("=")[2]) if False else "ask"
             self.json_response(200, self.server.session.collision_report(policy))
+            return
+        if self.path == "/api/jobs":
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            self.json_response(200, self.server.queue.snapshot())
+            return
+        match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/(download|preview)", self.path)
+        if match:
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            job_id, action = match.groups()
+            job = self.server.queue.jobs.get(job_id)
+            if job is None or job["status"] != "completed" or not job["output"]:
+                self.json_response(404, {"error": "Completed PDF not available."})
+                return
+            path = Path(job["output"])
+            if not path.is_file() or not path.is_relative_to(self.server.session.directory):
+                self.json_response(404, {"error": "PDF is not available for browser delivery."})
+                return
+            try:
+                if action == "download":
+                    headers = {"Content-Disposition": f'attachment; filename="{job["filename"]}"'}
+                    body = path.read_bytes()
+                    self.respond(200, body, "application/pdf",
+                                 {"Content-Disposition": f'attachment; filename="{job["filename"]}"'})
+                else:
+                    body = path.read_bytes()
+                    self.respond(200, body, "application/pdf")
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to read completed PDF: {exc}"})
+            return
+        if self.path == "/api/jobs.zip":
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            completed = [
+                job for job in self.server.queue.snapshot()
+                if job["status"] == "completed" and job["output"]
+            ]
+            if not completed:
+                self.json_response(404, {"error": "No completed PDFs are available."})
+                return
+            try:
+                from io import BytesIO
+                archive = BytesIO()
+                used = set()
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+                    for job in completed:
+                        path = Path(job["output"])
+                        if not path.is_file() or not path.is_relative_to(self.server.session.directory):
+                            continue
+                        filename = job["filename"]
+                        key = filename.lower()
+                        if key in used:
+                            stem = Path(filename).stem
+                            suffix = 2
+                            while filename.lower() in used:
+                                filename = safe_pdf_filename(f"{stem}-{suffix}")
+                                suffix += 1
+                        used.add(filename.lower())
+                        output.write(path, filename)
+                body = archive.getvalue()
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", 'attachment; filename="ascii-art-pdfs.zip"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to create ZIP: {exc}"})
             return
         match = re.fullmatch(r"/api/images/([0-9a-f]{32})/source", self.path)
         if match:
@@ -860,6 +1234,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(200, self.server.session.set_batch_destination(
                     data.get("mode"), data.get("folder")
                 ))
+                return
+            if self.path == "/api/jobs/start":
+                data = json.loads(body) if body else {}
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid generation request.")
+                policy = data.get("collision_policy", "ask")
+                if policy == "ask":
+                    report = self.server.session.collision_report()
+                    if report["conflicts"]:
+                        raise ValueError("Resolve filename conflicts before generation.")
+                job_ids = self.server.queue.start(policy)
+                self.json_response(202, {"job_ids": job_ids})
+                return
+            match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/cancel", self.path)
+            if match:
+                self.json_response(200, self.server.queue.cancel(match.group(1)))
+                return
+            if self.path == "/api/jobs/cancel-all":
+                self.json_response(200, self.server.queue.cancel_all())
                 return
             if self.path == "/api/folders/choose":
                 folder = None

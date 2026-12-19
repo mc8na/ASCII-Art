@@ -35,8 +35,10 @@ copies conversion settings across variants and recalculates automatic image
 orientation for each image; filenames and destinations are preserved. Batch and
 per-variant destinations are available for browser downloads or a local folder.
 Filename conflicts are detected within a batch and against existing local PDFs.
-PDF conversion, final publication, and browser/ZIP downloads are implemented in
-later checkpoints.
+Generation runs variants sequentially through the existing CLI with argument
+arrays. Completed PDFs can be previewed and downloaded individually or as a ZIP;
+folder destinations publish only successful PDFs. Text grids and palettes remain
+temporary session artifacts.
 
 Use "Close session" in the app or Ctrl-C in the terminal to stop the server and
 remove its private session files. Closing the browser tab alone does not stop

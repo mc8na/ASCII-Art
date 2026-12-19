@@ -661,6 +661,113 @@ $("folder-path").addEventListener("change", async () => {
   }
 });
 $("check-collisions").addEventListener("click", checkCollisions);
+let jobPoll = null;
+
+function renderJobs(jobs) {
+  const container = $("job-status");
+  container.replaceChildren();
+  let completed = 0;
+  for (const job of jobs) {
+    if (job.status === "completed") completed++;
+    const row = document.createElement("div");
+    row.className = `job-row ${job.status}`;
+    const title = document.createElement("strong");
+    title.textContent = `${job.filename} — ${job.status}`;
+    row.append(title);
+    if (job.message) {
+      const message = document.createElement("p");
+      message.className = "muted";
+      message.textContent = job.message;
+      row.append(message);
+    }
+    if (job.status === "completed") {
+      const actions = document.createElement("div");
+      actions.className = "button-row";
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "secondary";
+      preview.textContent = "Preview";
+      preview.addEventListener("click", () => {
+        $("pdf-preview").src = `/api/jobs/${job.id}/preview`;
+        $("pdf-preview-section").hidden = false;
+        $("pdf-preview-section").scrollIntoView({ behavior: "smooth" });
+      });
+      const download = document.createElement("a");
+      download.className = "secondary";
+      download.textContent = "Download";
+      download.href = `/api/jobs/${job.id}/download`;
+      download.download = job.filename;
+      actions.append(preview, download);
+      row.append(actions);
+    }
+    if (job.status === "queued" || job.status === "running") {
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "secondary";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", async () => {
+        await request(`/api/jobs/${job.id}/cancel`, { method: "POST", body: "" });
+        pollJobs();
+      });
+      row.append(cancel);
+    }
+    container.append(row);
+  }
+  $("download-zip").disabled = completed === 0;
+}
+
+async function pollJobs() {
+  try {
+    const jobs = await (await request("/api/jobs")).json();
+    renderJobs(jobs);
+    if (jobs.some((job) => ["queued", "running", "cancel_requested"].includes(job.status))) {
+      jobPoll = setTimeout(pollJobs, 500);
+    } else if (jobPoll) {
+      clearTimeout(jobPoll);
+      jobPoll = null;
+    }
+  } catch (error) {
+    message(`Unable to read job status: ${error.message}`);
+  }
+}
+
+async function startGeneration() {
+  try {
+    const report = await (await request("/api/collisions")).json();
+    let policy = "ask";
+    if (report.conflicts.length) {
+      const choice = prompt(
+        `${report.conflicts.length} filename conflict(s). Enter replace, rename, or skip.`,
+        "rename",
+      );
+      if (!choice) return;
+      policy = choice.trim().toLowerCase();
+      if (!["replace", "rename", "skip"].includes(policy)) {
+        $("collision-status").textContent = "Choose replace, rename, or skip.";
+        return;
+      }
+    }
+    const response = await request("/api/jobs/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ collision_policy: policy }),
+    });
+    await response.json();
+    if (jobPoll) clearTimeout(jobPoll);
+    await pollJobs();
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+$("generate").addEventListener("click", startGeneration);
+$("cancel-all").addEventListener("click", async () => {
+  await request("/api/jobs/cancel-all", { method: "POST", body: "" });
+  pollJobs();
+});
+$("download-zip").addEventListener("click", () => {
+  location.href = "/api/jobs.zip";
+});
 window.addEventListener("beforeunload", (event) => {
   if (dirty) event.preventDefault();
 });

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 
@@ -113,6 +114,91 @@ class LocalAppTests(unittest.TestCase):
                                  (2, 3) if orientation >= 5 else (3, 2))
                 self.assertEqual(image["variant"]["page_orientation"],
                                  "portrait" if orientation >= 5 else "landscape")
+
+    def test_phase5_pdf_command_is_argument_array_and_temporary_outputs(self):
+        image = self.add(png(3, 2), "command.png")
+        settings = image["variant"]["settings"].copy()
+        settings.update(
+            detail_mode="font", font_size=12,
+            charset="custom", characters=" .@",
+            orientation_mode="landscape",
+        )
+        if not settings["font_path"]:
+            self.skipTest("No compatible font available")
+        settings["_effective_orientation"] = "landscape"
+        work = Path(self.temp.name) / "job"
+        work.mkdir()
+        command = local_app.settings_to_pdf_command(
+            settings,
+            Path(self.temp.name) / "input.png",
+            work / "result.pdf",
+            work / "result.txt",
+            work / "result.profile",
+            self.converter,
+        )
+        self.assertIsInstance(command, list)
+        self.assertEqual(command[0:2], [sys.executable, str(local_app.ROOT / "ascii_pdf.py")])
+        self.assertIn("--image", command)
+        self.assertIn("--font-size", command)
+        self.assertIn("--characters", command)
+        self.assertIn(" .@", command)
+        self.assertIn("--text-output", command)
+        self.assertIn("--profile-output", command)
+
+    def test_phase5_queue_cancellation_and_sequential_status(self):
+        image = self.add(png(3, 2), "queue.png")
+        queue = local_app.ConversionQueue(self.images)
+        ids = queue.start("rename")
+        self.assertEqual(len(ids), 1)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            job = queue.snapshot()[0]
+            if job["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.01)
+        self.assertIn(job["status"], ("completed", "failed"))
+
+        queued = queue.cancel(ids[0])
+        self.assertIn(queued["status"], ("completed", "failed", "canceled"))
+
+    def test_phase5_cancel_all_terminates_queued_and_running_jobs(self):
+        image = self.add(png(3, 2), "cancel.png")
+        self.images.add_variant(image["id"], "Second")
+        queue = local_app.ConversionQueue(self.images)
+        queue.start("ask")
+        snapshot = queue.cancel_all()
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            snapshot = queue.snapshot()
+            if all(job["status"] not in ("queued", "running", "cancel_requested") for job in snapshot):
+                break
+            time.sleep(0.02)
+        self.assertTrue(snapshot)
+        self.assertTrue(all(job["status"] in ("canceled", "completed", "failed") for job in snapshot))
+
+    def test_phase5_real_pdf_generation_and_temporary_cleanup(self):
+        image = self.add(png(3, 2), "real.png")
+        if not image["variant"]["settings"]["font_path"]:
+            self.skipTest("No compatible font available")
+        try:
+            import reportlab  # noqa: F401
+        except ImportError:
+            self.skipTest("ReportLab is not installed")
+        queue = local_app.ConversionQueue(self.images)
+        ids = queue.start("ask")
+        deadline = time.time() + 120
+        job = None
+        while time.time() < deadline:
+            job = queue.snapshot()[0]
+            if job["status"] not in ("queued", "running", "cancel_requested"):
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(job)
+        self.assertEqual(job["status"], "completed", job["message"])
+        output = Path(job["output"])
+        self.assertTrue(output.is_file())
+        self.assertTrue(output.read_bytes().startswith(b"%PDF-"))
+        self.assertFalse(any(path.suffix in (".txt", ".profile") for path in output.parent.iterdir()))
 
     def test_phase4_variant_management_destinations_and_collisions(self):
         first = self.add(png(3, 2, 6), "first.png")
