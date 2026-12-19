@@ -20,13 +20,26 @@ Build the native converter before integration tests:
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+   $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
 ```
+
+Use pkg-config flags when available so non-system prefixes such as MacPorts
+`/opt/local` supply both headers (including `jpeglib.h`) and libraries. If
+pkg-config metadata is unavailable, use the platform's include and linker paths
+with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2`. Do not install native
+packages automatically; report the missing package and give the user the
+appropriate package-manager command.
+
+When build or test experience reveals a repeatable workflow gap, suggest a
+specific improvement to this skill or `AGENTS.md`, explaining its benefit. Wait
+for the user's approval before changing agent guidance.
 
 ## Verification
 
 1. Run the smallest relevant tests first.
-2. Use `python3 -m unittest tests.test_local_app` for local-app changes.
+2. Use `.venv/bin/python -m unittest tests.test_local_app` when the project
+   virtual environment exists and has its dependencies; otherwise use
+   `python3 -m unittest tests.test_local_app`.
 3. Run `python3 -B -m unittest discover -s tests -v` only when the task warrants
    the complete suite or as the final verification for a broad change.
 4. Run the smallest relevant CLI tests before escalating to the full suite.

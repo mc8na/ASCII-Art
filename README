@@ -8,7 +8,10 @@ images are not supported.
 Build on a POSIX system with GCC and the libpng, libjpeg, libwebp, libexif,
 and Little CMS development packages (for example, libpng-dev, libjpeg-dev,
 libwebp-dev, libexif-dev, and liblcms2-dev on Debian/Ubuntu):
-gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
+If pkg-config metadata is unavailable, use the platform's include and linker
+paths with `-lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2`.
 
 Local browser app (settings checkpoint):
 
@@ -21,26 +24,29 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
 ./launch_app.sh
 ```
 
-Install Homebrew development packages without the app doing it for you:
-`brew install little-cms2 libpng jpeg libwebp libexif`. macOS needs a compatible
-monospaced TrueType font. DejaVu Sans Mono can be uploaded through the app or
-installed locally. The app will list the system and user font directories.
+Install native development packages without the app doing it for you. With
+Homebrew, run `brew install pkgconf little-cms2 libpng jpeg libwebp libexif`.
+With MacPorts, run `sudo port install pkgconfig lcms2 libpng jpeg libwebp libexif`.
+pkg-config supplies package-manager-specific header and library paths, including
+the path to `jpeglib.h`. macOS needs a compatible monospaced TrueType font.
+DejaVu Sans Mono can be uploaded through the app or installed locally. The app
+will list the system and user font directories.
 
 ## Linux source setup
 
 Debian/Ubuntu:
 
 ```sh
-sudo apt-get install gcc libpng-dev libjpeg-dev libwebp-dev libexif-dev liblcms2-dev
+sudo apt-get install gcc pkg-config libpng-dev libjpeg-dev libwebp-dev libexif-dev liblcms2-dev
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-  -lpng -ljpeg -lwebpdemux -lwebp -lexif -llcms2
+  $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2)
 ./launch_app.sh
 ```
 
@@ -73,8 +79,10 @@ orientation depends on browser support; the displayed effective dimensions
 and selected page orientation determine the intended conversion settings.
 Each variant has independent settings; orientation changes save automatically.
 Settings are organized into Appearance, Detail & Characters, Page & Font, and
-Advanced tabs; switching tabs preserves unsaved edits. Select Save settings for
-other changes before switching images. Informational confirmations dismiss after
+Advanced tabs; switching tabs preserves unsaved edits. Save settings becomes
+available when the current variant differs from its saved settings; unsaved edits
+are protected when switching images or variants, closing the session, or leaving
+the page. Informational confirmations dismiss after
 five seconds unless hovered or focused. Multi-image uploads report one batch
 summary, with upload failures and thumbnail warnings available in expandable
 details. Compatible
@@ -82,9 +90,7 @@ local monospaced TrueType fonts are listed, and another
 .ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
 the private session. If no compatible font is found, select one explicitly.
 The layout illustration is proportional and is not a preview of the artwork.
-Variants can be added, duplicated, renamed, and removed. Select images and apply
-the current settings to each selected image's active variant; other variants,
-filenames, and destinations are preserved. Batch and
+Variants can be added, duplicated, renamed, and removed. Batch and
 per-variant destinations are available for browser downloads or a local folder.
 Filename conflicts are detected within a batch and against existing local PDFs.
 Generation runs variants sequentially through the existing CLI with argument

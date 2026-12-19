@@ -563,31 +563,6 @@ class ImageSession:
                 )
             return json.loads(json.dumps(list(self.images.values())))
 
-    def apply_settings_to_selected(self, image_ids, settings):
-        if (not isinstance(image_ids, list) or not image_ids or
-                any(not isinstance(image_id, str) for image_id in image_ids) or
-                len(set(image_ids)) != len(image_ids)):
-            raise ValueError("Select one or more images to update.")
-        with self.lock:
-            validate_settings(settings, self.fonts)
-            targets = []
-            for image_id in image_ids:
-                image = self.images.get(image_id)
-                if image is None:
-                    raise KeyError("Image not found.")
-                targets.append((image, self._variant(image)))
-            for image, variant in targets:
-                variant["settings"] = copy.deepcopy(settings)
-                variant["auto_orient"] = settings["auto_orient"]
-                variant["orientation_mode"] = settings["orientation_mode"]
-                dimensions = image["oriented_dimensions" if settings["auto_orient"] else "stored_dimensions"]
-                variant["page_orientation"] = (
-                    page_orientation(dimensions) if settings["orientation_mode"] == "auto"
-                    else settings["orientation_mode"]
-                )
-                image["effective_dimensions"] = dimensions
-            return json.loads(json.dumps([image for image, _ in targets]))
-
     def set_batch_destination(self, mode, folder=None):
         if mode not in ("browser", "folder"):
             raise ValueError("Destination mode must be browser or folder.")
@@ -1254,14 +1229,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Invalid apply-settings request.")
                 self.json_response(200, self.server.session.apply_settings_to_all(data["settings"]))
                 return
-            if self.path == "/api/apply-settings-selected":
-                data = json.loads(body)
-                if not isinstance(data, dict) or "image_ids" not in data or "settings" not in data:
-                    raise ValueError("Invalid selected-settings request.")
-                self.json_response(200, self.server.session.apply_settings_to_selected(
-                    data["image_ids"], data["settings"]
-                ))
-                return
             if self.path == "/api/destination":
                 data = json.loads(body)
                 if not isinstance(data, dict):
@@ -1302,7 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
                         'POSIX path of (choose folder with prompt "Choose PDF destination")',
                     ], capture_output=True, text=True, timeout=30)
                     if result.returncode:
-                        raise ValueError("Folder selection was canceled or unavailable.")
+                        self.json_response(200, {"canceled": True})
+                        return
                     chosen = result.stdout.strip()
                 elif shutil.which("zenity"):
                     result = subprocess.run([
@@ -1310,7 +1278,8 @@ class Handler(BaseHTTPRequestHandler):
                         "--title=Choose PDF destination",
                     ], capture_output=True, text=True, timeout=30)
                     if result.returncode:
-                        raise ValueError("Folder selection was canceled or unavailable.")
+                        self.json_response(200, {"canceled": True})
+                        return
                     chosen = result.stdout.strip()
                 else:
                     raise ValueError(

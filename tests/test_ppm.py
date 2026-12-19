@@ -100,9 +100,11 @@ class PPMCLITests(unittest.TestCase):
         image.write_bytes(
             b"P6\n3 1\n255\n" + bytes([0, 0, 0, 249, 249, 249, 255, 255, 255])
         )
-        result = self.run_ppm(image, self.output, "0", "--characters", " .@")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"@. \n")
+        for characters in (" .@", "@. ", ". @"):
+            with self.subTest(characters=characters):
+                result = self.run_ppm(image, self.output, "0", "--characters", characters)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"@. \n")
 
         result = self.run_ppm(image, self.output, "0", "--characters", "x")
         self.assertEqual(result.returncode, 0, result.stderr)

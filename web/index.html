@@ -30,7 +30,7 @@
                accept=".png,.jpg,.jpeg,.webp,.ppm,image/png,image/jpeg,image/webp,image/x-portable-pixmap">
       </div>
     </section>
-    <div id="messages" role="status" aria-live="polite"></div>
+    <aside id="messages" class="notification-area" role="region" aria-label="Notifications" aria-live="polite" aria-relevant="additions text"></aside>
     <details id="upload-details" class="upload-details" hidden>
       <summary id="upload-details-summary">Upload details</summary>
       <ul id="upload-detail-list"></ul>
@@ -40,13 +40,8 @@
         <div class="panel-heading"><div><p class="eyebrow">YOUR WORKSPACE</p><h2>Images &amp; variants</h2></div>
           <span id="image-count" class="count">0</span></div>
         <p class="muted">Each image starts with its own original variant.</p>
-        <div id="selection-tools" class="selection-tools" hidden>
-          <span id="selection-count" class="muted"></span>
-          <button id="apply-selected" class="secondary" type="button" disabled>Apply current settings</button>
-          <button id="clear-selection" class="secondary" type="button">Clear selection</button>
-        </div>
         <div id="image-list" class="image-list"></div>
-        <p id="empty-list" class="empty">Your selected images will appear here.</p>
+        <p id="empty-list" class="empty">Your uploaded images will appear here.</p>
       </section>
 
       <section class="panel">
@@ -69,7 +64,7 @@
           <h3 id="selected-name"></h3>
           <p id="dimensions" class="muted"></p>
           <form id="settings-form" novalidate>
-            <p class="muted">Changes apply to this variant only. Orientation saves automatically; save other changes before selecting another image.</p>
+            <p class="muted">Changes save to this image’s currently selected variant only. Orientation saves automatically.</p>
             <div class="settings-tabs" role="tablist" aria-label="Image setup settings">
               <button id="tab-appearance" class="settings-tab" type="button" role="tab" aria-controls="panel-appearance" aria-selected="true" tabindex="0">Appearance</button>
               <button id="tab-detail" class="settings-tab" type="button" role="tab" aria-controls="panel-detail" aria-selected="false" tabindex="-1">Detail &amp; Characters</button>
@@ -182,7 +177,7 @@
             </div>
             <p id="settings-error" class="form-error" role="alert" tabindex="-1" hidden></p>
             <p id="settings-status" role="status" aria-live="polite"></p>
-            <button type="submit" id="save-settings">Save settings</button>
+            <button type="submit" id="save-settings" disabled>Save settings</button>
           </form>
         </div>
       </section>

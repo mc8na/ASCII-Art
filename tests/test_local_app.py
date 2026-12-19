@@ -77,6 +77,26 @@ class LocalAppTests(unittest.TestCase):
     def add(self, data, name="image.png"):
         return self.images.add(io.BytesIO(data), name)
 
+    def test_frontend_notification_and_destination_regression_contracts(self):
+        app = (ROOT / "web/app.js").read_text()
+        html = (ROOT / "web/index.html").read_text()
+        css = (ROOT / "web/style.css").read_text()
+        backend = (ROOT / "local_app.py").read_text()
+
+        self.assertIn("clearPersistentError(\"batch-destination\")", app)
+        self.assertIn("clearPersistentError(\"folder-selection\")", app)
+        self.assertIn("requestId !== destinationRequestSequence", app)
+        self.assertIn("syncBatchDestinationControls(savedBatchDestination)", app)
+        self.assertIn("data.canceled", app)
+        self.assertIn("persistentErrors", app)
+        self.assertIn("notification-dismiss", app)
+        self.assertIn("role=\"region\"", html)
+        self.assertIn("aria-live=\"polite\"", html)
+        self.assertIn("position: fixed", css)
+        self.assertIn("max-height", css)
+        self.assertIn("overflow-y: auto", css)
+        self.assertGreaterEqual(backend.count('{"canceled": True}'), 2)
+
     def test_formats_are_detected_by_content_and_fully_decoded(self):
         jpeg = Path(self.temp.name) / "input.jpg"
         webp = Path(self.temp.name) / "input.webp"
@@ -121,33 +141,6 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(self.images.get(square["id"])["variant"]["orientation_mode"], "auto")
         with self.assertRaises(ValueError):
             self.images.update(first_id, "false", "auto")
-
-    def test_apply_settings_to_selected_updates_only_active_variants(self):
-        source = self.add(png(3, 2), "source.png")
-        target = self.add(png(2, 3), "target.png")
-        target_original = target["variants"][0]
-        target = self.images.add_variant(target["id"], "Alternate")
-        target_alternate = target["variant"]
-        settings = source["variant"]["settings"].copy()
-        source_settings = settings.copy()
-        settings["invert"] = not settings["invert"]
-
-        result = self.images.apply_settings_to_selected([target["id"]], settings)
-        updated = result[0]
-        original_after = next(item for item in updated["variants"] if item["id"] == target_original["id"])
-        alternate_after = next(item for item in updated["variants"] if item["id"] == target_alternate["id"])
-
-        self.assertEqual(original_after["settings"], target_original["settings"])
-        self.assertEqual(alternate_after["settings"], settings)
-        self.assertEqual(alternate_after["filename"], target_alternate["filename"])
-        self.assertEqual(alternate_after["destination"], target_alternate["destination"])
-        self.assertEqual(self.images.get(source["id"])["variant"]["settings"], source_settings)
-
-        with self.assertRaises(KeyError):
-            self.images.apply_settings_to_selected([target["id"], "f" * 32], settings)
-        current = self.images.get(target["id"])
-        current_alternate = next(item for item in current["variants"] if item["id"] == target_alternate["id"])
-        self.assertEqual(current_alternate["settings"], settings)
 
     def test_all_exif_orientations_follow_effective_dimensions(self):
         for orientation in range(1, 9):

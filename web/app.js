@@ -13,14 +13,18 @@ const thumbnails = new Map();
 let fonts = [];
 let selected = null;
 const selectedVariants = new Map();
-const selectedTargets = new Set();
-let dirty = false;
+const savedSettings = new Map();
+const orientationSaved = new Set();
 let saving = false;
+let orientationSaving = false;
 let activeSettingsTab = "appearance";
 const informationalNotifications = [];
 const maxInformationalNotifications = 3;
 let overflowCount = 0;
 let overflowMessage = "";
+const persistentErrors = new Map();
+let destinationRequestSequence = 0;
+let savedBatchDestination = { mode: "browser", folder: null };
 
 function currentImage() {
   return images.find((item) => item.id === selected) || null;
@@ -31,6 +35,77 @@ function currentVariant() {
   if (!image) return null;
   const id = selectedVariants.get(image.id) || image.selected_variant || image.variant?.id;
   return image.variants?.find((variant) => variant.id === id) || image.variant;
+}
+
+function canonicalSettings(settings) {
+  if (!settings) return null;
+  const numberValue = (value) => {
+    if (value === null || value === undefined || String(value).trim() === "") return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : String(value);
+  };
+  const mode = settings.detail_mode;
+  const charset = settings.charset;
+  const pageSize = settings.page_size;
+  return {
+    color_aware: Boolean(settings.color_aware), invert: Boolean(settings.invert),
+    auto_orient: Boolean(settings.auto_orient), color_managed: Boolean(settings.color_managed),
+    tone_map: String(settings.tone_map ?? ""), contrast: String(settings.contrast ?? ""),
+    detail_mode: String(mode ?? ""), block_size: mode === "block" ? numberValue(settings.block_size) : null,
+    font_size: mode === "font" ? numberValue(settings.font_size) : null,
+    charset: String(charset ?? ""), characters: charset === "custom" ? String(settings.characters ?? "") : "",
+    font_path: String(settings.font_path ?? ""), page_size: String(pageSize ?? ""),
+    page_width: pageSize === "custom" ? numberValue(settings.page_width) : null,
+    page_height: pageSize === "custom" ? numberValue(settings.page_height) : null,
+    orientation_mode: String(settings.orientation_mode ?? ""),
+    margin: numberValue(settings.margin), leading_em: numberValue(settings.leading_em),
+    dpi: numberValue(settings.dpi), palette_cache: Boolean(settings.palette_cache),
+    converter: String(settings.converter ?? ""), verbose: Boolean(settings.verbose),
+  };
+}
+
+function formSettingsForComparison() {
+  const value = (key) => {
+    const control = $(settingsFields[key]);
+    return control.type === "checkbox" ? control.checked : control.value;
+  };
+  const numberValue = (key) => {
+    const raw = value(key).trim();
+    if (!raw) return null;
+    const number = Number(raw);
+    return Number.isFinite(number) ? number : raw;
+  };
+  const mode = value("detail_mode"), charset = value("charset"), pageSize = value("page_size");
+  return canonicalSettings({
+    color_aware: value("color_aware"), invert: value("invert"),
+    auto_orient: value("auto_orient"), color_managed: value("color_managed"),
+    tone_map: value("tone_map"), contrast: value("contrast"), detail_mode: mode,
+    block_size: mode === "block" ? numberValue("block_size") : null,
+    font_size: mode === "font" ? numberValue("font_size") : null,
+    charset, characters: charset === "custom" ? value("characters") : "",
+    font_path: value("font_path"), page_size: pageSize,
+    page_width: pageSize === "custom" ? numberValue("page_width") : null,
+    page_height: pageSize === "custom" ? numberValue("page_height") : null,
+    orientation_mode: document.querySelector('input[name="orientation"]:checked')?.value || "",
+    margin: numberValue("margin"), leading_em: numberValue("leading_em"), dpi: numberValue("dpi"),
+    palette_cache: value("palette_cache"), converter: value("converter"), verbose: value("verbose"),
+  });
+}
+
+function hasUnsavedChanges() {
+  const variant = currentVariant();
+  if (!variant) return false;
+  const saved = savedSettings.get(variant.id);
+  return !!saved && JSON.stringify(formSettingsForComparison()) !== JSON.stringify(saved);
+}
+
+function updateSettingsState() {
+  const dirty = hasUnsavedChanges();
+  const status = saving || orientationSaving ? "Saving…" :
+    dirty ? "Unsaved changes" :
+      orientationSaved.has(currentVariant()?.id) ? "Orientation saved for this variant" : "No unsaved changes";
+  $("settings-status").textContent = status;
+  $("save-settings").disabled = !currentVariant() || !dirty || saving || orientationSaving;
 }
 
 function notificationText(entry) {
@@ -184,6 +259,32 @@ function updateNotification(entry, text, options = {}) {
   return entry;
 }
 
+function clearPersistentError(key) {
+  const entry = persistentErrors.get(key);
+  if (!entry) return;
+  persistentErrors.delete(key);
+  entry.node.remove();
+}
+
+function persistentError(key, text) {
+  clearPersistentError(key);
+  const entry = document.createElement("div");
+  entry.className = "message notification-error";
+  entry.setAttribute("role", "alert");
+  const copy = document.createElement("p");
+  copy.textContent = text;
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "notification-dismiss secondary";
+  dismiss.setAttribute("aria-label", `Dismiss notification: ${text}`);
+  dismiss.textContent = "Dismiss";
+  dismiss.addEventListener("click", () => clearPersistentError(key));
+  entry.append(copy, dismiss);
+  $("messages").append(entry);
+  persistentErrors.set(key, { node: entry });
+  return entry;
+}
+
 function message(text, info = false, options = {}) {
   if (info) {
     if (options.coalesce !== false) {
@@ -246,38 +347,23 @@ async function loadThumbnail(image) {
 function renderImages() {
   $("image-count").textContent = images.length;
   $("empty-list").hidden = images.length !== 0;
-  $("selection-tools").hidden = images.length === 0;
-  const selectedCount = selectedTargets.size;
-  $("selection-count").textContent = `${selectedCount} image${selectedCount === 1 ? "" : "s"} selected`;
-  $("apply-selected").disabled = saving || selectedCount === 0;
-  $("clear-selection").disabled = saving || selectedCount === 0;
   const list = $("image-list");
   const focusedControl = list.contains(document.activeElement) ? {
     imageId: document.activeElement.closest("[data-image-id]")?.dataset.imageId,
-    selector: document.activeElement.matches(".image-select") ? ".image-select" : ".image-target-select",
+    selector: ".image-select",
   } : null;
   list.replaceChildren();
   for (const image of images) {
     const row = document.createElement("div");
-    row.className = `image-item${image.id === selected ? " selected" : ""}${selectedTargets.has(image.id) ? " target-selected" : ""}`;
+    row.className = `image-item${image.id === selected ? " selected" : ""}`;
     row.dataset.imageId = image.id;
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.className = "image-target-select";
-    checkbox.checked = selectedTargets.has(image.id);
-    checkbox.disabled = saving;
-    checkbox.setAttribute("aria-label", `Select ${image.name} to receive the current settings`);
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) selectedTargets.add(image.id);
-      else selectedTargets.delete(image.id);
-      renderImages();
-    });
     const button = document.createElement("button");
     button.type = "button";
     button.className = "image-select";
     button.dataset.imageId = image.id;
-    button.disabled = saving;
+    button.disabled = saving || orientationSaving;
     button.setAttribute("aria-current", String(image.id === selected));
+    button.setAttribute("aria-label", image.id === selected ? `Editing ${image.name}` : `Edit ${image.name}`);
     const source = thumbnails.get(image.id);
     const thumb = document.createElement(source ? "img" : "span");
     thumb.className = source ? "thumb" : "thumb thumb-placeholder";
@@ -296,16 +382,21 @@ function renderImages() {
     const detail = document.createElement("small");
     detail.textContent = `${image.variants?.length || 1} variant${(image.variants?.length || 1) === 1 ? "" : "s"} · Not generated`;
     text.append(name, detail);
+    if (image.id === selected) {
+      const editing = document.createElement("span");
+      editing.className = "editing-badge";
+      editing.textContent = "Editing";
+      text.append(editing);
+    }
     button.append(thumb, text);
     button.addEventListener("click", () => {
       if (saving) return;
       if (selected === image.id) return;
-      if (dirty && !confirm("Discard unsaved settings for this variant?")) return;
-      dirty = false;
+      if (hasUnsavedChanges() && !confirm("Discard unsaved settings for this variant?")) return;
       selected = image.id;
       render();
     });
-    row.append(checkbox, button);
+    row.append(button);
     list.append(row);
   }
   if (focusedControl?.imageId) {
@@ -313,14 +404,18 @@ function renderImages() {
   }
 }
 
-function render() {
+function render(options = {}) {
   renderImages();
   const image = images.find((item) => item.id === selected);
   $("settings").hidden = !image;
   $("empty-settings").hidden = !!image;
-  if (!image) return;
+  if (!image) {
+    updateSettingsState();
+    return;
+  }
   const variant = currentVariant();
   if (!variant) return;
+  if (!savedSettings.has(variant.id)) savedSettings.set(variant.id, canonicalSettings(variant.settings));
   selectedVariants.set(image.id, variant.id);
   image.selected_variant = variant.id;
   image.variant = variant;
@@ -335,7 +430,8 @@ function render() {
     select.append(option);
   }
   select.value = variant.id;
-  loadSettings(variant.settings);
+  if (!options.preserveSettings) loadSettings(variant.settings);
+  else updateSettingsState();
   renderVariantFiles();
   const src = thumbnails.get(image.id);
   $("preview").hidden = !src;
@@ -380,7 +476,7 @@ async function addFiles(files) {
         addUploadDetail("Thumbnail warning", `${image.name}: ${error.message}`);
       }
       added++;
-      if (!dirty && !saving) render();
+      if (!hasUnsavedChanges() && !saving) render();
       else renderImages();
     } catch (error) {
       failures.push(`${file.name}: ${error.message}`);
@@ -455,8 +551,8 @@ function loadSettings(settings) {
   }
   document.querySelector(`input[name="orientation"][value="${settings.orientation_mode}"]`).checked = true;
   $("settings-error").hidden = true;
-  $("settings-status").textContent = dirty ? "Unsaved changes." : "Settings saved for this variant.";
   updateSettingsDisplay();
+  updateSettingsState();
 }
 
 function updateSettingsDisplay() {
@@ -601,13 +697,16 @@ async function saveSettings(event) {
   try {
     const settings = readSettings();
     saving = true;
+    updateSettingsState();
     document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #image-list input, #file-picker")
       .forEach((control) => { control.disabled = true; });
     const response = await request(`/api/images/${image.id}/variants/${variant.id}/settings`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings),
     });
     Object.assign(image, await response.json());
-    dirty = false;
+    const savedVariant = image.variants?.find((item) => item.id === variant.id) || image.variant;
+    savedSettings.set(variant.id, canonicalSettings(savedVariant.settings));
+    orientationSaved.delete(variant.id);
     render();
   } catch (error) {
     presentSettingsError(error);
@@ -616,13 +715,18 @@ async function saveSettings(event) {
     document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #image-list button, #image-list input, #file-picker")
       .forEach((control) => { control.disabled = false; });
     updateSettingsDisplay();
+    updateSettingsState();
+    renderImages();
   }
 }
 
 async function saveOrientation() {
   const image = images.find((item) => item.id === selected);
-  if (!image) return;
-  saving = true;
+  const variant = currentVariant();
+  if (!image || !variant || orientationSaving) return;
+  orientationSaving = true;
+  updateSettingsState();
+  renderImages();
   const controls = document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker');
   controls.forEach((control) => { control.disabled = true; });
   try {
@@ -635,18 +739,23 @@ async function saveOrientation() {
       }),
     });
     Object.assign(image, await response.json());
+    const savedVariant = image.variants?.find((item) => item.id === variant.id) || image.variant;
+    savedSettings.set(variant.id, canonicalSettings(savedVariant.settings));
+    orientationSaved.add(variant.id);
     const thumb = document.querySelector(`.image-item[data-image-id="${image.id}"] img`);
     if (thumb) thumb.classList.toggle("unoriented", !image.variant.auto_orient);
-    $("settings-status").textContent = dirty ? "Unsaved changes." : "Orientation saved for this variant.";
   } catch (error) {
     $("auto-orient").checked = image.variant.auto_orient;
     document.querySelector(`input[name="orientation"][value="${image.variant.orientation_mode}"]`).checked = true;
+    updateSettingsState();
     message(`${image.name}: unable to save orientation: ${error.message}`);
   } finally {
-    saving = false;
+    orientationSaving = false;
     document.querySelectorAll('#auto-orient, input[name="orientation"], #save-settings, #image-list button, #file-picker')
       .forEach((control) => { control.disabled = false; });
     updateSettingsDisplay();
+    updateSettingsState();
+    renderImages();
   }
 }
 
@@ -654,6 +763,8 @@ async function variantAction(action, extra = {}) {
   const image = currentImage();
   const variant = currentVariant();
   if (!image || !variant) return;
+  if (["duplicate", "remove"].includes(action) && hasUnsavedChanges() &&
+      !confirm("Discard unsaved settings for this variant?")) return;
   const method = action === "remove" ? "DELETE" :
     action === "duplicate" ? "POST" : "POST";
   let path = `/api/images/${image.id}/variants/${variant.id}`;
@@ -670,14 +781,15 @@ async function variantAction(action, extra = {}) {
   const index = images.findIndex((item) => item.id === image.id);
   images[index] = updated;
   selectedVariants.set(image.id, updated.selected_variant);
-  dirty = false;
-  render();
+  if (action !== "rename") savedSettings.clear();
+  render(action === "rename" ? { preserveSettings: true } : {});
   message(`Variant ${action}d.`, true);
 }
 
 async function addVariant() {
   const image = currentImage();
   if (!image) return;
+  if (hasUnsavedChanges() && !confirm("Discard unsaved settings for this variant?")) return;
   const name = prompt("New variant name", `Variant ${image.variants.length + 1}`);
   if (!name) return;
   try {
@@ -690,7 +802,7 @@ async function addVariant() {
     const index = images.findIndex((item) => item.id === image.id);
     images[index] = updated;
     selectedVariants.set(image.id, updated.selected_variant);
-    dirty = false;
+    savedSettings.clear();
     render();
     message(`Added ${name}.`, true);
   } catch (error) {
@@ -769,17 +881,40 @@ function renderVariantFiles() {
 }
 
 async function setBatchDestination(mode, folder) {
+  const requestId = ++destinationRequestSequence;
   const payload = { mode };
   if (mode === "folder" && folder) payload.folder = folder;
-  const response = await request("/api/destination", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await response.json();
-  $("folder-status").textContent = data.mode === "folder" ?
-    `Batch folder: ${data.folder}` : "Browser downloads are used.";
-  renderVariantFiles();
-  message("Batch destination updated.", true);
+  try {
+    const response = await request("/api/destination", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (requestId !== destinationRequestSequence) return data;
+    savedBatchDestination = { mode: data.mode, folder: data.folder || null };
+    clearPersistentError("batch-destination");
+    clearPersistentError("folder-selection");
+    syncBatchDestinationControls(savedBatchDestination);
+    $("folder-status").textContent = data.mode === "folder" ?
+      `Batch folder: ${data.folder}` : "Browser downloads are used.";
+    renderVariantFiles();
+    message("Batch destination updated.", true);
+    return data;
+  } catch (error) {
+    if (requestId !== destinationRequestSequence) return null;
+    syncBatchDestinationControls(savedBatchDestination);
+    persistentError("batch-destination", `Unable to update batch destination: ${error.message}`);
+    throw error;
+  }
+}
+
+function syncBatchDestinationControls(destination) {
+  const radio = document.querySelector(`input[name="batch-destination"][value="${destination.mode}"]`);
+  if (radio) radio.checked = true;
+  $("folder-controls").hidden = destination.mode !== "folder";
+  if (destination.folder) $("folder-path").value = destination.folder;
+  $("folder-status").textContent = destination.mode === "folder" ?
+    `Batch folder: ${destination.folder || $("folder-path").value}` : "Browser downloads are used.";
 }
 
 async function checkCollisions() {
@@ -833,8 +968,7 @@ async function uploadFont(event) {
     fonts.push(font);
     if (selected === imageId) {
       populateFonts(font.path);
-      dirty = true;
-      $("settings-status").textContent = "Unsaved changes.";
+      updateSettingsState();
     }
     message(`Validated font ${file.name}.`, true);
   } catch (error) {
@@ -861,24 +995,26 @@ drop.addEventListener("drop", (event) => addFiles(Array.from(event.dataTransfer.
 $("settings-form").addEventListener("submit", saveSettings);
 $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "font-file") return;
-  if (event.target.id === "auto-orient" || event.target.name === "orientation") {
-    updateSettingsDisplay();
-    saveOrientation();
-    return;
-  }
-  dirty = true;
-  $("settings-status").textContent = "Unsaved changes.";
+  if (event.target.id === "auto-orient" || event.target.name === "orientation") return;
+  updateSettingsState();
   $("settings-error").hidden = true;
   updateSettingsDisplay();
+});
+$("settings-form").addEventListener("change", (event) => {
+  if (event.target.id === "font-file") return;
+  $("settings-error").hidden = true;
+  updateSettingsDisplay();
+  if (event.target.id === "auto-orient" || event.target.name === "orientation") saveOrientation();
+  else updateSettingsState();
 });
 $("font-file").addEventListener("change", uploadFont);
 $("variant-select").addEventListener("change", async (event) => {
   const image = currentImage();
-  if (!image || dirty && !confirm("Discard unsaved settings for this variant?")) {
+  if (!image || hasUnsavedChanges() && !confirm("Discard unsaved settings for this variant?")) {
     event.target.value = currentVariant()?.id || "";
     return;
   }
-  dirty = false;
+  const previousVariantId = currentVariant()?.id || "";
   selectedVariants.set(image.id, event.target.value);
   try {
     const response = await request(`/api/images/${image.id}/variants/${event.target.value}`, {
@@ -889,6 +1025,8 @@ $("variant-select").addEventListener("change", async (event) => {
     images[images.findIndex((item) => item.id === image.id)] = updated;
     render();
   } catch (error) {
+    selectedVariants.set(image.id, previousVariantId);
+    event.target.value = previousVariantId;
     message(error.message);
   }
 });
@@ -909,44 +1047,13 @@ $("rename-variant").addEventListener("click", async () => {
 $("remove-variant").addEventListener("click", async () => {
   if (currentVariant() && confirm("Remove this variant?")) await variantAction("remove");
 });
-$("apply-selected").addEventListener("click", async () => {
-  if (!selectedTargets.size) return;
-  const imageIds = Array.from(selectedTargets);
-  if (!confirm(`Apply the settings currently shown to ${imageIds.length} selected image${imageIds.length === 1 ? "" : "s"}' active variant${imageIds.length === 1 ? "" : "s"}? Other variants, filenames, and destinations will not change.`)) return;
-  try {
-    const settings = readSettings();
-    saving = true;
-    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #file-picker")
-      .forEach((control) => { control.disabled = true; });
-    renderImages();
-    const response = await request("/api/apply-settings-selected", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_ids: imageIds, settings }),
-    });
-    const result = await response.json();
-    result.forEach((image) => {
-      images[images.findIndex((item) => item.id === image.id)] = image;
-    });
-    if (imageIds.includes(selected)) {
-      dirty = false;
-      render();
-    } else {
-      renderImages();
-    }
-    message(`Settings applied to ${imageIds.length} selected image${imageIds.length === 1 ? "" : "s"}.`, true);
-  } catch (error) {
-    presentSettingsError(error);
-  } finally {
-    saving = false;
-    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, #file-picker")
-      .forEach((control) => { control.disabled = false; });
-    renderImages();
-  }
-});
 for (const radio of document.querySelectorAll('input[name="batch-destination"]')) {
   radio.addEventListener("change", async () => {
     $("folder-controls").hidden = radio.value !== "folder";
-    if (radio.value === "browser") await setBatchDestination("browser");
+    if (radio.value === "browser") {
+      try { await setBatchDestination("browser"); }
+      catch (_) { /* The keyed error remains; the controls reflect saved state. */ }
+    }
   });
 }
 $("choose-folder").addEventListener("click", async () => {
@@ -958,10 +1065,14 @@ $("choose-folder").addEventListener("click", async () => {
       body: JSON.stringify(manual ? { folder: manual } : {}),
     });
     const data = await response.json();
+    if (data.canceled) {
+      clearPersistentError("folder-selection");
+      return;
+    }
     $("folder-path").value = data.folder;
     await setBatchDestination("folder", data.folder);
   } catch (error) {
-    message(error.message);
+    persistentError("folder-selection", error.message);
   }
 });
 $("folder-path").addEventListener("change", async () => {
@@ -969,7 +1080,7 @@ $("folder-path").addEventListener("change", async () => {
   try {
     await setBatchDestination("folder", $("folder-path").value.trim());
   } catch (error) {
-    message(error.message);
+    persistentError("batch-destination", `Unable to update batch destination: ${error.message}`);
   }
 });
 $("check-collisions").addEventListener("click", checkCollisions);
@@ -1081,10 +1192,10 @@ $("download-zip").addEventListener("click", () => {
   location.href = "/api/jobs.zip";
 });
 window.addEventListener("beforeunload", (event) => {
-  if (dirty) event.preventDefault();
+  if (hasUnsavedChanges()) event.preventDefault();
 });
 $("close-session").addEventListener("click", async () => {
-  if (dirty && !confirm("Close the session and discard unsaved settings?")) return;
+  if (hasUnsavedChanges() && !confirm("Close the session and discard unsaved settings?")) return;
   try {
     await request("/api/shutdown", { method: "POST", body: "" });
     sessionStorage.removeItem("ascii-session-token");
@@ -1099,6 +1210,9 @@ $("close-session").addEventListener("click", async () => {
 
 async function restore() {
   try {
+    const destination = await (await request("/api/destination")).json();
+    savedBatchDestination = { mode: destination.mode, folder: destination.folder || null };
+    syncBatchDestinationControls(savedBatchDestination);
     fonts = await (await request("/api/fonts")).json();
     const response = await request("/api/images");
     for (const image of await response.json()) {

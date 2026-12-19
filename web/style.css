@@ -17,7 +17,7 @@ h3 { overflow-wrap: anywhere; }
 .drop-icon { width: 3.4rem; height: 3.4rem; border-radius: 12px; background: #dcefeb; color: #17635d; display: grid; place-items: center; font-size: 2rem; }
 button { display: inline-block; font: inherit; font-weight: 650; border: 1px solid #176a63; background: #176a63; color: white; border-radius: 7px; padding: .65rem 1rem; cursor: pointer; }
 button.secondary { background: white; color: #304c4c; border-color: #b7c8c6; }
-button:disabled { opacity: .6; cursor: wait; }
+button:disabled { opacity: .6; cursor: default; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #e99945; outline-offset: 3px; }
 .message:focus-visible { outline: 3px solid #e99945; outline-offset: 2px; }
 .file-input { display: block; width: 100%; max-width: 16rem; margin-top: .5rem; font: inherit; color: #53636b; font-size: .8rem; }
@@ -27,12 +27,10 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .panel-heading { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
 .empty { padding: 2rem 1rem; text-align: center; color: #71818b; background: #f7f9fa; border-radius: 8px; }
 .image-list { display: grid; gap: .6rem; }
-.image-item { min-width: 0; display: flex; gap: .55rem; align-items: center; background: #fff; border: 1px solid #dce5e7; border-radius: 7px; padding: .35rem; color: #25343c; }
-.image-item.selected { background: #eff8f5; border-color: #458b7f; }
-.image-item.target-selected { border-color: #458b7f; }
-.image-target-select { flex: none; width: 1rem; height: 1rem; margin: 0 .25rem; accent-color: #17635d; }
-.image-select { width: auto; min-width: 0; flex: 1; display: flex; gap: .8rem; align-items: center; padding: .3rem; border: 0; background: transparent; color: inherit; text-align: left; }
-.selection-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .75rem 0; }
+.image-item { min-width: 0; display: flex; gap: .45rem; align-items: center; background: #fff; border: 1px solid #dce5e7; border-left: 4px solid transparent; border-radius: 7px; padding: .25rem; color: #25343c; }
+.image-item.selected { background: #eff8f5; border-left-color: #287568; }
+.image-select { width: auto; min-width: 0; min-height: 44px; flex: 1; display: flex; gap: .8rem; align-items: center; padding: .3rem; border: 0; background: transparent; color: inherit; text-align: left; }
+.editing-badge { flex: none; margin-left: .4rem; padding: .15rem .4rem; border: 1px solid #8caf9f; border-radius: 3px; color: #285d50; font-size: .72rem; font-weight: 700; }
 .thumb { width: 3.3rem; height: 3.3rem; object-fit: contain; background: #edf2f2; border-radius: 5px; flex: none; }
 .unoriented { image-orientation: none; }
 .thumb-placeholder { display: grid; place-items: center; font-size: .65rem; color: #526c68; }
@@ -88,5 +86,11 @@ button.danger { border-color: #9a4d43; background: #fff; color: #753128; }
 .pdf-preview iframe { width: 100%; height: 520px; border: 1px solid #dce5e7; border-radius: 8px; }
 .button-row a { display: inline-block; text-decoration: none; padding: .65rem 1rem; border-radius: 7px; }
 @media (max-width: 700px) { .workspace { grid-template-columns: 1fr; } .intro { flex-direction: column; } .drop-zone { padding: 1.4rem; } }
+.notification-area { position: fixed; right: 1rem; bottom: 1rem; z-index: 1000; width: min(28rem, calc(100vw - 2rem)); max-height: min(50vh, 32rem); overflow-y: auto; display: grid; gap: .5rem; pointer-events: none; }
+.notification-area .message, .notification-area .notification-error { pointer-events: auto; margin: 0; }
+.notification-error { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: center; }
+.notification-error p { margin: 0; overflow-wrap: anywhere; }
+.notification-dismiss { padding: .45rem .65rem; }
+@media (max-width: 480px) { .notification-area { left: .75rem; right: .75rem; bottom: .75rem; width: auto; max-height: 40vh; } .notification-error { grid-template-columns: 1fr; } }
 @media (max-width: 700px) { .variant-file-row { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 480px) { .settings-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
