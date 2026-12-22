@@ -112,6 +112,29 @@ function previewSettingsKey(settings) {
   return JSON.stringify(canonicalSettings(settings));
 }
 
+function compactPreviewError(detail) {
+  const text = String(detail || "").toLowerCase();
+  if (text.includes("empty rendered cell") || text.includes("unable to measure")) {
+    return "Preview too detailed. Increase font size or DPI, reduce margins, or choose Automatic detail.";
+  }
+  if (text.includes("image grid cannot fit") || text.includes("page is too small")) {
+    return "Preview is too large for the page. Increase page size or reduce margins.";
+  }
+  if (text.includes("timed out") || text.includes("timeout")) {
+    return "Preview took too long. Reduce the detail level or try again.";
+  }
+  if (text.includes("could not be decoded") || text.includes("unable to decode") || text.includes("unsupported image")) {
+    return "The image could not be previewed. Try another image or export a copy.";
+  }
+  if (text.includes("selected font") || (text.includes("font") && /missing|cannot|does not contain|load|unsupported|compat/.test(text))) {
+    return "Selected font cannot be used. Choose another font and try again.";
+  }
+  if (text.includes("converter") && (text.includes("unavailable") || text.includes("executable"))) {
+    return "The preview converter is unavailable. Reinstall the app dependencies and try again.";
+  }
+  return "Preview could not be generated. Check the settings and try again.";
+}
+
 function showAsciiPreviewState(status, message = "") {
   const image = $("ascii-preview-image");
   const empty = $("ascii-preview-empty");
@@ -136,7 +159,7 @@ function showAsciiPreviewState(status, message = "") {
   } else if (status === "failed") {
     image.hidden = true;
     empty.hidden = false;
-    empty.textContent = message || "Preview generation failed.";
+    empty.textContent = compactPreviewError(message);
     label.textContent = "Error";
   } else {
     image.hidden = true;
@@ -187,7 +210,7 @@ async function refreshAsciiPreviewStatus(image, variant, sequence) {
   } catch (error) {
     if (sequence !== asciiPreviewSequence) return;
     if (currentImage()?.id === image.id && currentVariant()?.id === variant.id) {
-      showAsciiPreviewState("failed", error.message);
+      showAsciiPreviewState("failed", compactPreviewError(error.message));
     }
   }
 }
@@ -217,8 +240,9 @@ async function requestAsciiPreview(image, variant) {
   } catch (error) {
     if (sequence !== asciiPreviewSequence) return;
     if (currentImage()?.id === image.id && currentVariant()?.id === variant.id) {
-      asciiPreviewStates.set(variant.id, { settingsKey, status: "failed", error: error.message });
-      showAsciiPreviewState("failed", error.message);
+      const previewError = compactPreviewError(error.message);
+      asciiPreviewStates.set(variant.id, { settingsKey, status: "failed", error: previewError });
+      showAsciiPreviewState("failed", previewError);
     }
   }
 }
@@ -1178,6 +1202,8 @@ function syncBatchDestinationControls(destination) {
   const radio = document.querySelector(`input[name="batch-destination"][value="${destination.mode}"]`);
   if (radio) radio.checked = true;
   $("choose-folder").hidden = destination.mode !== "folder";
+  $("batch-destination-info").textContent = destination.mode === "folder" && destination.folder ?
+    `Destination folder: ${destination.folder}` : "Browser delivery";
 }
 
 async function checkCollisions() {
@@ -1342,43 +1368,116 @@ $("choose-folder").addEventListener("click", async () => {
 });
 $("check-collisions").addEventListener("click", checkCollisions);
 let jobPoll = null;
+let pdfPreviewUrl = null;
+let pdfPreviewSequence = 0;
+let pdfPreviewJobId = null;
+
+async function downloadFile(path, filename) {
+  const response = await request(path);
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 
 function renderJobs(jobs) {
   const container = $("job-status");
   container.replaceChildren();
-  let completed = 0;
+  let browserCompleted = 0;
   for (const job of jobs) {
-    if (job.status === "completed") completed++;
+    const localDestination = job.destination?.mode === "folder";
+    if (job.status === "completed" && !localDestination) browserCompleted++;
     const row = document.createElement("div");
     row.className = `job-row ${job.status}`;
+    const details = document.createElement("div");
+    details.className = "job-details";
     const title = document.createElement("strong");
     title.textContent = `${job.filename} — ${job.status}`;
-    row.append(title);
+    details.append(title);
+    const destination = document.createElement("p");
+    destination.className = "muted job-destination";
+    destination.textContent = localDestination ?
+      `Destination: ${job.destination.folder}` : "Destination: Browser";
+    details.append(destination);
     if (job.message) {
       const message = document.createElement("p");
       message.className = "muted";
       message.textContent = job.message;
-      row.append(message);
+      details.append(message);
     }
+    row.append(details);
+    const actions = document.createElement("div");
+    actions.className = "job-row-actions";
     if (job.status === "completed") {
-      const actions = document.createElement("div");
-      actions.className = "button-row";
-      const preview = document.createElement("button");
-      preview.type = "button";
-      preview.className = "secondary";
-      preview.textContent = "Preview";
-      preview.addEventListener("click", () => {
-        $("pdf-preview").src = `/api/jobs/${job.id}/preview`;
-        $("pdf-preview-section").hidden = false;
-        $("pdf-preview-section").scrollIntoView({ behavior: "smooth" });
+      if (!localDestination) {
+        const preview = document.createElement("button");
+        preview.type = "button";
+        preview.className = "secondary";
+        preview.textContent = "Preview";
+        preview.addEventListener("click", async () => {
+          const sequence = ++pdfPreviewSequence;
+          try {
+            const response = await request(`/api/jobs/${job.id}/preview`);
+            const blob = await response.blob();
+            if (sequence !== pdfPreviewSequence) return;
+            const url = URL.createObjectURL(blob);
+            $("pdf-preview").src = url;
+            if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+            pdfPreviewUrl = url;
+            pdfPreviewJobId = job.id;
+            $("pdf-preview-section").hidden = false;
+            $("pdf-preview-section").scrollIntoView({ behavior: "smooth" });
+          } catch (error) {
+            if (sequence === pdfPreviewSequence) message(`Unable to preview PDF: ${error.message}`);
+          }
+        });
+        const download = document.createElement("button");
+        download.type = "button";
+        download.className = "secondary";
+        download.textContent = "Download";
+        download.addEventListener("click", async () => {
+          try { await downloadFile(`/api/jobs/${job.id}/download`, job.filename); }
+          catch (error) { message(`Unable to download PDF: ${error.message}`); }
+        });
+        actions.append(preview, download);
+      }
+      const discard = document.createElement("button");
+      discard.type = "button";
+      discard.className = "job-discard";
+      discard.setAttribute("aria-label", `Discard ${job.filename}`);
+      discard.title = localDestination ? "Remove job; keep local PDF" : "Delete session PDF and remove job";
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("class", "trash-icon");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("aria-hidden", "true");
+      icon.setAttribute("focusable", "false");
+      icon.innerHTML = '<path d="M4.5 7.5h15M9 7.5V5.75c0-.97.78-1.75 1.75-1.75h2.5C14.22 4 15 4.78 15 5.75V7.5"/><path class="trash-body" d="m6.75 7.75.8 11.05c.05.68.62 1.2 1.3 1.2h6.3c.68 0 1.25-.52 1.3-1.2l.8-11.05"/><path d="M10 10.5v6.25M14 10.5v6.25"/>';
+      discard.append(icon);
+      discard.addEventListener("click", async () => {
+        const confirmation = localDestination ?
+          `Remove ${job.filename} from this list? The PDF will remain in ${job.destination.folder}.` :
+          `Delete the session copy of ${job.filename} and remove this completed job?`;
+        if (!confirm(confirmation)) return;
+        try {
+          await request(`/api/jobs/${job.id}`, { method: "DELETE" });
+          if (pdfPreviewJobId === job.id) {
+            ++pdfPreviewSequence;
+            $("pdf-preview").removeAttribute("src");
+            $("pdf-preview-section").hidden = true;
+            if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+            pdfPreviewUrl = null;
+            pdfPreviewJobId = null;
+          }
+          await pollJobs();
+        } catch (error) {
+          message(`Unable to discard completed job: ${error.message}`);
+        }
       });
-      const download = document.createElement("a");
-      download.className = "secondary";
-      download.textContent = "Download";
-      download.href = `/api/jobs/${job.id}/download`;
-      download.download = job.filename;
-      actions.append(preview, download);
-      row.append(actions);
+      actions.append(discard);
     }
     if (job.status === "queued" || job.status === "running") {
       const cancel = document.createElement("button");
@@ -1389,11 +1488,12 @@ function renderJobs(jobs) {
         await request(`/api/jobs/${job.id}/cancel`, { method: "POST", body: "" });
         pollJobs();
       });
-      row.append(cancel);
+      actions.append(cancel);
     }
+    if (actions.childElementCount) row.append(actions);
     container.append(row);
   }
-  $("download-zip").disabled = completed === 0;
+  $("download-zip").disabled = browserCompleted === 0;
   $("cancel-all").disabled = !jobs.some((job) => ["queued", "running"].includes(job.status));
 }
 
@@ -1446,8 +1546,9 @@ $("cancel-all").addEventListener("click", async () => {
   await request("/api/jobs/cancel-all", { method: "POST", body: "" });
   pollJobs();
 });
-$("download-zip").addEventListener("click", () => {
-  location.href = "/api/jobs.zip";
+$("download-zip").addEventListener("click", async () => {
+  try { await downloadFile("/api/jobs.zip", "ascii-art-pdfs.zip"); }
+  catch (error) { message(`Unable to download ZIP: ${error.message}`); }
 });
 window.addEventListener("beforeunload", (event) => {
   if (hasUnsavedChanges()) event.preventDefault();
@@ -1456,6 +1557,7 @@ $("close-session").addEventListener("click", async () => {
   if (hasUnsavedChanges() && !confirm("Close the session and discard unsaved settings?")) return;
   try {
     await request("/api/shutdown", { method: "POST", body: "" });
+    $("close-session").disabled = true;
     sessionStorage.removeItem("ascii-session-token");
     document.querySelector("main").replaceChildren();
     const closed = document.createElement("p");

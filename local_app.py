@@ -141,6 +141,29 @@ def apply_tonal_treatment(settings, treatment):
     return result
 
 
+def preview_error_message(detail):
+    text = str(detail).lower()
+    if "empty rendered cell" in text or "unable to measure" in text:
+        return "Preview too detailed. Increase font size or DPI, reduce margins, or choose Automatic detail."
+    if "image grid cannot fit" in text or "page is too small" in text:
+        return "Preview is too large for the page. Increase page size or reduce margins."
+    if "font" in text and any(marker in text for marker in (
+            "missing", "cannot", "does not contain", "load", "unsupported", "compat",
+    )):
+        return "Selected font cannot be used. Choose another font and try again."
+    if "timed out" in text or "timeout" in text:
+        return "Preview took too long. Reduce the detail level or try again."
+    if "could not be decoded" in text or "unable to decode" in text or "unsupported image" in text:
+        return "The image could not be previewed. Try another image or export a copy."
+    if "pymupdf" in text or "renderer" in text or "pdf" in text:
+        return "Preview could not be rendered. Check the settings and try again."
+    if "converter" in text and ("unavailable" in text or "executable" in text):
+        return "The preview converter is unavailable. Reinstall the app dependencies and try again."
+    if "unable to publish preview" in text:
+        return "Preview could not be prepared. Try again."
+    return "Preview could not be generated. Check the settings and try again."
+
+
 def metadata_error_kind(detail):
     text = detail.lower()
     orientation_markers = (
@@ -963,6 +986,27 @@ class ConversionQueue:
         with self.lock:
             return [dict(job) for job in (self.jobs[job_id] for job_id in self.order)]
 
+    def discard(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                raise KeyError("Job not found.")
+            if job["status"] != "completed":
+                raise ValueError("Only completed jobs can be discarded.")
+            destination = job.get("destination") or {}
+            output = job.get("output")
+            if output and destination.get("mode") != "folder":
+                path = Path(output)
+                if not path.is_relative_to(self.session.directory):
+                    raise ValueError("Refusing to delete a PDF outside the session.")
+                if path.exists() or path.is_symlink():
+                    if not path.is_file() and not path.is_symlink():
+                        raise ValueError("Refusing to delete a non-file output.")
+                    path.unlink()
+            del self.jobs[job_id]
+            self.order.remove(job_id)
+            return {"removed": True}
+
     def start(self, policy="ask"):
         if policy not in ("ask", "replace", "rename", "skip"):
             raise ValueError("Choose replace, rename, or skip for filename conflicts.")
@@ -1301,7 +1345,7 @@ class PreviewQueue:
             pending = self.pending.get(key)
             if pending is not None:
                 pending["status"] = status
-                pending["error"] = error
+                pending["error"] = preview_error_message(error) if status == "failed" and error else ""
                 pending["metadata_error"] = metadata_error
 
     def _run(self):
@@ -1464,6 +1508,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'self'; style-src 'self'; "
                          "img-src 'self' blob:; connect-src 'self'; "
+                         "frame-src blob:; "
                          "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
@@ -1600,9 +1645,12 @@ class Handler(BaseHTTPRequestHandler):
             completed = [
                 job for job in self.server.queue.snapshot()
                 if job["status"] == "completed" and job["output"]
+                and (job.get("destination") or {}).get("mode") != "folder"
+                and Path(job["output"]).is_relative_to(self.server.session.directory)
+                and Path(job["output"]).is_file()
             ]
             if not completed:
-                self.json_response(404, {"error": "No completed PDFs are available."})
+                self.json_response(404, {"error": "No completed browser PDFs are available."})
                 return
             try:
                 from io import BytesIO
@@ -1691,6 +1739,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             self.close_connection = True
             self.json_response(403, {"error": "Unauthorized request."})
+            return
+        match = re.fullmatch(r"/api/jobs/([0-9a-f]{32})", self.path)
+        if match:
+            try:
+                self.json_response(200, self.server.queue.discard(match.group(1)))
+            except KeyError as exc:
+                self.json_response(404, {"error": str(exc)})
+            except ValueError as exc:
+                self.json_response(409, {"error": str(exc)})
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to discard completed PDF: {exc}"})
             return
         match = re.fullmatch(
             r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})",

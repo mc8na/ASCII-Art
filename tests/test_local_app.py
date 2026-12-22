@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import zipfile
 import zlib
 
 import local_app
@@ -299,13 +300,11 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("requestId !== destinationRequestSequence", app)
         self.assertIn("syncBatchDestinationControls(savedBatchDestination)", app)
         self.assertIn("async function chooseLocalFolder()", app)
-        self.assertNotIn("folder-path", app)
-        self.assertNotIn("folder-status", app)
+        self.assertIn('$("batch-destination-info")', app)
         self.assertIn('id="choose-folder"', html)
+        self.assertIn('id="batch-destination-info"', html)
         self.assertIn("Choose Folder", html)
         self.assertIn("PPM, PNG, JPEG/MPO, WebP, HEIC/HEIF, AVIF, TIFF, static GIF · max 50 MiB each", html)
-        self.assertNotIn("folder-path", html)
-        self.assertNotIn("folder-status", html)
         self.assertNotIn("Enter an absolute local folder path", backend)
         self.assertIn("data.canceled", app)
         self.assertIn("persistentErrors", app)
@@ -322,6 +321,12 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("aria-live=\"polite\"", html)
         self.assertIn("position: fixed", css)
         self.assertIn("max-height", css)
+        self.assertIn('className = "job-discard"', app)
+        self.assertIn('createElementNS("http://www.w3.org/2000/svg", "svg")', app)
+        self.assertIn('class="trash-body"', app)
+        self.assertIn(".job-discard svg", css)
+        self.assertIn('method: "DELETE"', app)
+        self.assertIn('job.destination?.mode === "folder"', app)
         self.assertIn("overflow-y: auto", css)
         self.assertGreaterEqual(backend.count('{"canceled": True}'), 2)
 
@@ -393,7 +398,8 @@ class LocalAppTests(unittest.TestCase):
                     break
                 time.sleep(0.02)
             self.assertEqual(status["status"], "failed")
-            self.assertIn("preview converter unavailable", status["error"])
+            self.assertEqual(status["error"], "The preview converter is unavailable. Reinstall the app dependencies and try again.")
+            self.assertLessEqual(len(status["error"]), 120)
         self.assertEqual(self.images.get(image["id"])["variant"]["settings"], settings)
         before = set(self.session.path.iterdir())
         time.sleep(0.05)
@@ -748,6 +754,71 @@ class LocalAppTests(unittest.TestCase):
             self.images.add_font(io.BytesIO(b"not a font"), "invalid.ttf")
         self.assertEqual(set(self.session.path.iterdir()), before)
 
+    def test_completed_pdf_delivery_requires_auth_and_allows_blob_preview(self):
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        job_id = "a" * 32
+        pdf = b"%PDF-1.4\nexample\n%%EOF"
+        output = self.session.path / "example.pdf"
+        output.write_bytes(pdf)
+        server.queue.jobs[job_id] = {
+            "id": job_id, "status": "completed", "output": str(output),
+            "filename": "example.pdf", "destination": {"mode": "browser"},
+        }
+        server.queue.order.append(job_id)
+        local_output = Path(self.temp.name) / "local.pdf"
+        local_output.write_bytes(pdf)
+        local_job_id = "b" * 32
+        server.queue.jobs[local_job_id] = {
+            "id": local_job_id, "status": "completed", "output": str(local_output),
+            "filename": "local.pdf",
+            "destination": {"mode": "folder", "folder": self.temp.name},
+        }
+        server.queue.order.append(local_job_id)
+
+        def request(path, headers=None, method="GET"):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            connection.request(method, path, headers=headers or {})
+            response = connection.getresponse()
+            result = response.status, dict(response.getheaders()), response.read()
+            connection.close()
+            return result
+
+        status, headers, _body = request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("frame-src blob:", headers["Content-Security-Policy"])
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+        for action in ("preview", "download"):
+            endpoint = f"/api/jobs/{job_id}/{action}"
+            self.assertEqual(request(endpoint)[0], 403)
+            status, headers, body = request(endpoint, auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Content-Type"], "application/pdf")
+            self.assertEqual(body, pdf)
+            if action == "download":
+                self.assertEqual(headers["Content-Disposition"], 'attachment; filename="example.pdf"')
+        self.assertEqual(request("/api/jobs.zip")[0], 403)
+        status, _headers, body = request("/api/jobs.zip", auth)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(archive.namelist(), ["example.pdf"])
+            self.assertEqual(archive.read("example.pdf"), pdf)
+        for action in ("preview", "download"):
+            status, _headers, _body = request(f"/api/jobs/{local_job_id}/{action}", auth)
+            self.assertEqual(status, 404)
+        self.assertEqual(request(f"/api/jobs/{job_id}", method="DELETE")[0], 403)
+        self.assertEqual(request(f"/api/jobs/{job_id}", auth, "DELETE")[0], 200)
+        self.assertFalse(output.exists())
+        self.assertEqual(request(f"/api/jobs/{local_job_id}", auth, "DELETE")[0], 200)
+        self.assertTrue(local_output.exists())
+        self.assertEqual(request("/api/jobs.zip", auth)[0], 404)
+
     def test_http_intake_origin_protection_and_shutdown(self):
         server = local_app.AppServer(self.images)
         thread = threading.Thread(target=server.serve_forever)
@@ -947,6 +1018,21 @@ class LocalAppTests(unittest.TestCase):
         reversed_settings["retry_without_color_profile"] = False
         reversed_image = self.images.update_variant_settings(image["id"], variant["id"], reversed_settings)
         self.assertFalse(reversed_image["variant"]["settings"]["retry_without_color_profile"])
+
+    def test_preview_error_messages_are_compact_and_actionable(self):
+        cases = (
+            ("empty rendered cell for character code 32", "Preview too detailed"),
+            ("unable to measure the selected font palette", "Preview too detailed"),
+            ("image grid cannot fit inside the selected page", "Preview is too large"),
+            ("Preview converter unavailable", "converter is unavailable"),
+            ("Unable to decode HEIF thumbnail", "could not be previewed"),
+            ("Unexpected low-level converter failure", "Check the settings"),
+        )
+        for detail, expected in cases:
+            with self.subTest(detail=detail):
+                message = local_app.preview_error_message(detail)
+                self.assertIn(expected, message)
+                self.assertLessEqual(len(message), 120)
 
     def test_preview_cache_and_orientation_recovery_are_variant_specific(self):
         image = self.add(png(3, 2))
