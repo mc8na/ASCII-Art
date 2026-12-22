@@ -487,10 +487,14 @@ function message(text, info = false, options = {}) {
     }
     return appendInformationalNotification(text, options);
   }
-  const entry = document.createElement("p");
-  entry.className = "message";
-  entry.textContent = text;
+  const entry = document.createElement("div");
+  entry.className = "message notification-error";
+  entry.setAttribute("role", "alert");
+  const copy = document.createElement("p");
+  copy.textContent = text;
+  entry.append(copy);
   $("messages").append(entry);
+  setTimeout(() => entry.remove(), 8000);
   return entry;
 }
 
@@ -534,7 +538,15 @@ async function loadThumbnail(image) {
   }
 }
 
+function updateImageActionButtons() {
+  const variantCount = images.reduce((count, image) =>
+    count + (image.variants || (image.variant ? [image.variant] : [])).length, 0);
+  $("generate").disabled = variantCount === 0;
+  $("check-collisions").disabled = variantCount === 0;
+}
+
 function renderImages() {
+  updateImageActionButtons();
   $("image-count").textContent = images.length;
   $("empty-list").hidden = images.length !== 0;
   const list = $("image-list");
@@ -1196,7 +1208,8 @@ async function checkCollisions() {
       action === "replace" ? "Replace was selected; existing files will only be replaced after confirmation in the final generation step." :
         "Conflicting jobs will be skipped.";
   } catch (error) {
-    $("collision-status").textContent = error.message;
+    $("collision-status").textContent = "";
+    message(error.message);
   }
 }
 
@@ -1388,6 +1401,7 @@ function renderJobs(jobs) {
     container.append(row);
   }
   $("download-zip").disabled = completed === 0;
+  $("cancel-all").disabled = !jobs.some((job) => ["queued", "running"].includes(job.status));
 }
 
 async function pollJobs() {
@@ -1417,7 +1431,7 @@ async function startGeneration() {
       if (!choice) return;
       policy = choice.trim().toLowerCase();
       if (!["replace", "rename", "skip"].includes(policy)) {
-        $("collision-status").textContent = "Choose replace, rename, or skip.";
+        message("Choose replace, rename, or skip.");
         return;
       }
     }
@@ -1473,6 +1487,7 @@ async function restore() {
     }
     selected = images[0]?.id || null;
     render();
+    await pollJobs();
   } catch (error) {
     message(`Unable to connect to the local session: ${error.message}`);
   }
