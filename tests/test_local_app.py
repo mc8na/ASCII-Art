@@ -303,6 +303,7 @@ class LocalAppTests(unittest.TestCase):
         self.assertNotIn("folder-status", app)
         self.assertIn('id="choose-folder"', html)
         self.assertIn("Choose Folder", html)
+        self.assertIn("PPM, PNG, JPEG/MPO, WebP, HEIC/HEIF, AVIF, TIFF, static GIF · max 50 MiB each", html)
         self.assertNotIn("folder-path", html)
         self.assertNotIn("folder-status", html)
         self.assertNotIn("Enter an absolute local folder path", backend)
