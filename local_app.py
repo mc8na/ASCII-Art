@@ -5,6 +5,7 @@ import argparse
 import copy
 import fcntl
 import hashlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -306,19 +307,83 @@ class SessionDirectory:
 
 
 def media_type(path):
-    with path.open("rb") as source:
-        header = source.read(12)
-    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
-    if header.startswith(b"\xff\xd8"):
-        return "image/jpeg"
-    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
-        return "image/webp"
-    if header[4:8] == b"ftyp":
+    if data.startswith(b"\xff\xd8"):
+        pos = 2
+        saw_mpf = False
+        while pos + 4 <= len(data):
+            if data[pos] != 0xff:
+                pos += 1
+                continue
+            marker = data[pos + 1]
+            pos += 2
+            if marker in (0xda, 0xd9):
+                break
+            if pos + 2 > len(data):
+                break
+            segment_size = int.from_bytes(data[pos:pos + 2], "big")
+            if segment_size < 2 or pos + segment_size > len(data):
+                break
+            payload = pos + 2
+            end = pos + segment_size
+            if marker == 0xe2 and payload + 16 <= end:
+                mpf_payload = data[payload:end]
+                if mpf_payload.startswith(b"MPF\0"):
+                    little = mpf_payload[4:6] == b"II"
+                    big = mpf_payload[4:6] == b"MM"
+                    if little or big:
+                        signature = (int.from_bytes(mpf_payload[6:8], "little") if little
+                                     else int.from_bytes(mpf_payload[6:8], "big"))
+                        root = (int.from_bytes(mpf_payload[8:12], "little") if little
+                                else int.from_bytes(mpf_payload[8:12], "big"))
+                        if signature == 42 and 0 <= root <= len(mpf_payload) - 6:
+                            entry_offset = 4 + root
+                            if entry_offset + 2 <= len(mpf_payload):
+                                entry_count = (int.from_bytes(mpf_payload[entry_offset:entry_offset + 2], "little")
+                                               if little else
+                                               int.from_bytes(mpf_payload[entry_offset:entry_offset + 2], "big"))
+                                if entry_count and entry_offset + 2 + entry_count * 12 <= len(mpf_payload):
+                                    saw_mpf = True
+                                    break
+            pos = end
+        return "image/mpo" if saw_mpf else "image/jpeg"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        box_size = int.from_bytes(data[:4], "big")
+        if box_size == 1:
+            if len(data) < 16:
+                raise ValueError("Unsupported or truncated ISO-BMFF container.")
+            box_size = int.from_bytes(data[8:16], "big")
+            brand_start = 16
+            compatible_start = 24
+        elif box_size == 0:
+            box_size = len(data)
+            brand_start = 8
+            compatible_start = 16
+        else:
+            brand_start = 8
+            compatible_start = 16
+        if box_size < 16 or box_size > len(data):
+            raise ValueError("Unsupported or truncated ISO-BMFF container.")
+        is_avif = ((box_size - brand_start >= 4 and
+                    data[brand_start:brand_start + 4] in (b"avif", b"avis")) or
+                   any(data[offset:offset + 4] in (b"avif", b"avis")
+                       for offset in range(compatible_start,
+                                            box_size - 3,
+                                            4)))
+        if is_avif:
+                return "image/avif"
         return "image/heif"
-    if header.startswith(b"P6"):
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"II\x2a\x00") or data.startswith(b"MM\x00\x2a"):
+        return "image/tiff"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"P6"):
         return "image/x-portable-pixmap"
-    raise ValueError("Unsupported image. Choose a PNG, JPEG, still WebP, HEIC/HEIF, or P6 PPM.")
+    raise ValueError("Unsupported image. Choose a P6 PPM, PNG, JPEG/MPO, still WebP, HEIC/HEIF, AVIF, TIFF, or static GIF.")
 
 
 def page_orientation(dimensions):
@@ -460,6 +525,9 @@ class ImageSession:
                 raise ValueError("Image could not be decoded: " +
                                  (result.stderr.strip() or "converter failed"))
             validation.unlink(missing_ok=True)
+            self.source_thumbnail(image_id,
+                                  kind != "image/x-portable-pixmap" and not orientation_metadata_error,
+                                  False)
             variant = {
                 "id": secrets.token_hex(16),
                 "name": "Original",
@@ -820,10 +888,14 @@ class ImageSession:
 
     def source_thumbnail(self, image_id, auto_orient, color_managed):
         mode = f"{'oriented' if auto_orient else 'stored'}-{'managed' if color_managed else 'plain'}"
-        cache_path = self.source_thumbnail_directory / f"{image_id}-{mode}.png"
         source_path = self.directory / f"{image_id}.image"
+        source_digest = hashlib.sha256(source_path.read_bytes()).hexdigest()[:16]
+        cache_path = self.source_thumbnail_directory / f"{image_id}-{source_digest}-{mode}.png"
         is_ppm = media_type(source_path) == "image/x-portable-pixmap"
         with self.source_thumbnail_lock:
+            for stale_path in self.source_thumbnail_directory.glob(f"{image_id}-*.png"):
+                if stale_path != cache_path:
+                    stale_path.unlink(missing_ok=True)
             try:
                 cached = (cache_path.read_bytes()
                           if cache_path.stat().st_size <= SOURCE_THUMBNAIL_MAX_BYTES else b"")
@@ -854,23 +926,19 @@ class ImageSession:
                                             text=True, encoding="utf-8", errors="replace",
                                             timeout=120, env=process_env)
                 except subprocess.TimeoutExpired as exc:
-                    if is_ppm:
-                        raise ValueError("PPM thumbnail generation timed out after 120 seconds.") from exc
-                    raise ValueError("HEIF thumbnail generation timed out after 120 seconds.") from exc
+                    kind_name = media_type(source_path).removeprefix("image/").upper()
+                    raise ValueError(f"{kind_name} thumbnail generation timed out after 120 seconds.") from exc
                 if result.returncode:
                     detail = result.stderr.strip() or result.stdout.strip() or "Image decoder failed."
-                    if is_ppm:
-                        raise ValueError(f"Unable to decode PPM thumbnail: {detail[-2000:]}")
-                    raise ValueError(f"Unable to decode HEIF thumbnail: {detail[-2000:]}")
+                    kind_name = media_type(source_path).removeprefix("image/").upper()
+                    raise ValueError(f"Unable to decode {kind_name} thumbnail: {detail[-2000:]}")
                 if temporary_path.stat().st_size > SOURCE_THUMBNAIL_MAX_BYTES:
-                    if is_ppm:
-                        raise ValueError("PPM thumbnail exceeded the 4 MiB PNG size limit.")
-                    raise ValueError("HEIF thumbnail exceeded the 4 MiB PNG size limit.")
+                    kind_name = media_type(source_path).removeprefix("image/").upper()
+                    raise ValueError(f"{kind_name} thumbnail exceeded the 4 MiB PNG size limit.")
                 data = temporary_path.read_bytes()
                 if not self._valid_source_thumbnail(data):
-                    if is_ppm:
-                        raise ValueError("PPM decoder did not produce a valid bounded PNG thumbnail.")
-                    raise ValueError("HEIF decoder did not produce a valid bounded PNG thumbnail.")
+                    kind_name = media_type(source_path).removeprefix("image/").upper()
+                    raise ValueError(f"{kind_name} decoder did not produce a valid bounded PNG thumbnail.")
                 os.chmod(temporary_path, 0o600)
                 os.replace(temporary_path, cache_path)
                 return data
@@ -1582,38 +1650,36 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(404, {"error": "Image not found."})
                 return
             try:
-                if image["media_type"] == "image/x-portable-pixmap":
-                    if has_source_query:
-                        self.json_response(404, {"error": "Not found."})
-                        return
-                    data = self.server.session.source_thumbnail(image["id"], False, False)
-                    self.respond(200, data, "image/png")
-                    return
-                if image["media_type"] == "image/heif":
-                    settings = image["variant"]["settings"]
-                    auto_orient = bool(settings["auto_orient"] and
-                                       not settings["use_stored_orientation"])
-                    color_managed = bool(settings["color_managed"] and
-                                         not settings["retry_without_color_profile"])
-                    if has_source_query:
-                        query = parse_qs(source_query, keep_blank_values=True, strict_parsing=True)
-                        if set(query) - {"auto_orient"} or len(query.get("auto_orient", [])) > 1:
-                            raise ValueError("Invalid HEIF thumbnail options.")
-                        if "auto_orient" in query:
-                            value = query["auto_orient"][0]
-                            if value not in ("0", "1"):
-                                raise ValueError("Invalid HEIF orientation option.")
-                            auto_orient = value == "1"
-                    data = self.server.session.source_thumbnail(
-                        image["id"], auto_orient, color_managed,
-                    )
-                    self.respond(200, data, "image/png")
-                    return
-                if has_source_query:
+                settings = image["variant"]["settings"]
+                kind = image["media_type"]
+                auto_orient = bool(kind != "image/x-portable-pixmap" and
+                                   settings.get("auto_orient") and
+                                   not settings.get("use_stored_orientation"))
+                color_managed = bool(settings.get("color_managed") and
+                                     not settings.get("retry_without_color_profile"))
+                if kind == "image/x-portable-pixmap" and has_source_query:
                     self.json_response(404, {"error": "Not found."})
                     return
-                data = (self.server.session.directory / (image["id"] + ".image")).read_bytes()
-                self.respond(200, data, image["media_type"])
+                if has_source_query:
+                    query = parse_qs(source_query, keep_blank_values=True, strict_parsing=True)
+                    if set(query) - {"auto_orient", "color_managed"}:
+                        raise ValueError("Invalid thumbnail options.")
+                    if len(query.get("auto_orient", [])) > 1 or len(query.get("color_managed", [])) > 1:
+                        raise ValueError("Invalid thumbnail options.")
+                    if "auto_orient" in query:
+                        value = query["auto_orient"][0]
+                        if value not in ("0", "1"):
+                            raise ValueError("Invalid thumbnail orientation option.")
+                        auto_orient = value == "1"
+                    if "color_managed" in query:
+                        value = query["color_managed"][0]
+                        if value not in ("0", "1"):
+                            raise ValueError("Invalid thumbnail color option.")
+                        color_managed = value == "1" and kind != "image/x-portable-pixmap"
+                data = self.server.session.source_thumbnail(
+                    image["id"], auto_orient, kind != "image/x-portable-pixmap" and color_managed,
+                )
+                self.respond(200, data, "image/png")
             except ValueError as exc:
                 self.json_response(400, {"error": str(exc)})
             except OSError as exc:

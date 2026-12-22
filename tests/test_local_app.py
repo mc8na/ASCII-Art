@@ -269,6 +269,25 @@ class LocalAppTests(unittest.TestCase):
         self.assertFalse(any(path.name.startswith(malformed_id)
                              for path in (self.session.path / "source-thumbnails").iterdir()))
 
+    def test_mpo_avif_tiff_and_gif_media_types_use_signatures(self):
+        mpf = (b"MPF\0II\x2a\0" + struct.pack("<I", 8) +
+               struct.pack("<H", 1) + struct.pack("<HHII", 0xb002, 7, 16, 30) +
+               struct.pack("<I", 0) + b"\0" * 20)
+        mpo = b"\xff\xd8\xff\xe2" + struct.pack(">H", len(mpf) + 2) + mpf
+        cases = (
+            (mpo, "image/mpo"),
+            (b"\x00\x00\x00\x18ftypavif\0\0\0\0mif1avif", "image/avif"),
+            (b"II\x2a\0" + b"\0" * 12, "image/tiff"),
+            (b"MM\0\x2a" + b"\0" * 12, "image/tiff"),
+            (b"GIF87a" + b"\0" * 20, "image/gif"),
+            (b"GIF89a" + b"\0" * 20, "image/gif"),
+        )
+        for index, (data, expected) in enumerate(cases):
+            with self.subTest(index=index):
+                path = self.session.path / f"signature-{index}.data"
+                path.write_bytes(data)
+                self.assertEqual(local_app.media_type(path), expected)
+
     def test_frontend_notification_and_destination_regression_contracts(self):
         app = (ROOT / "web/app.js").read_text()
         html = (ROOT / "web/index.html").read_text()
@@ -761,12 +780,18 @@ class LocalAppTests(unittest.TestCase):
         response = connection.getresponse()
         self.assertEqual(response.status, 200)
         self.assertEqual(response.getheader("Content-Type"), "image/png")
-        self.assertEqual(response.read(), png(3, 2, 6))
+        thumbnail = response.read()
+        self.assertTrue(thumbnail.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png_dimensions(thumbnail)[0] <= local_app.SOURCE_THUMBNAIL_MAX_EDGE)
+        self.assertTrue(png_dimensions(thumbnail)[1] <= local_app.SOURCE_THUMBNAIL_MAX_EDGE)
         connection.close()
-        status, error = request("GET", f"/api/images/{image['id']}/source?auto_orient=1",
-                    headers=auth)
-        self.assertEqual(status, 404)
-        self.assertEqual(error, {"error": "Not found."})
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", f"/api/images/{image['id']}/source?auto_orient=1", headers=auth)
+        response = connection.getresponse()
+        oriented_thumbnail = response.read()
+        connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(oriented_thumbnail.startswith(b"\x89PNG\r\n\x1a\n"))
         status, changed = request("POST", f"/api/images/{image['id']}/orientation",
                                   json.dumps({"auto_orient": False, "orientation_mode": "auto"}),
                                   auth)

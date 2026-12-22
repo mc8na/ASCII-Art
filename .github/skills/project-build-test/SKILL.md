@@ -20,7 +20,7 @@ Build the native converter before integration tests:
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o ppm-ascii ppm.c \
-   $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif)
+   $(pkg-config --cflags --libs libpng libjpeg libwebpdemux libwebp libexif lcms2 libheif libtiff-4)
 ```
 
 Use pkg-config flags when available so non-system prefixes such as MacPorts

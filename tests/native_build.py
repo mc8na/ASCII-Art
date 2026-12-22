@@ -15,5 +15,5 @@ def pkg_config_flags(*packages):
 
 def converter_flags():
     return pkg_config_flags(
-        "libpng", "libjpeg", "libwebpdemux", "libwebp", "libexif", "lcms2", "libheif",
-    ) or ["-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2", "-lheif"]
+        "libpng", "libjpeg", "libwebpdemux", "libwebp", "libexif", "lcms2", "libheif", "libtiff-4",
+    ) or ["-lpng", "-ljpeg", "-lwebpdemux", "-lwebp", "-lexif", "-llcms2", "-lheif", "-ltiff"]

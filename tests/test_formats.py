@@ -76,6 +76,112 @@ def jpeg_with_exif(data, orientation):
     return data[:2] + marker + data[2:]
 
 
+def little_endian_tiff(width, height, pixels=None):
+    pixels = pixels or bytes(value for y in range(height) for x in range(width)
+                             for value in (255 if (x + y) & 1 else 0,))
+    ifd_offset = 8
+    data_offset = ifd_offset + 2 + 9 * 12 + 4
+    entries = (
+        (256, 4, 1, width),
+        (257, 4, 1, height),
+        (258, 3, 1, 8),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (273, 4, 1, data_offset),
+        (277, 3, 1, 1),
+        (278, 4, 1, height),
+        (279, 4, 1, len(pixels)),
+    )
+    result = bytearray(b"II\x2a\x00" + struct.pack("<I", ifd_offset))
+    result += struct.pack("<H", len(entries))
+    for tag, kind, count, value in entries:
+        packed = struct.pack("<HHI", tag, kind, count)
+        if kind == 3:
+            packed += struct.pack("<H", value) + b"\0\0"
+        else:
+            packed += struct.pack("<I", value)
+        result += packed
+    result += struct.pack("<I", 0)
+    result += pixels
+    return bytes(result)
+
+
+def big_endian_tiff(width, height, pixels=None):
+    pixels = pixels or bytes(value for y in range(height) for x in range(width)
+                             for value in (255 if (x + y) & 1 else 0,))
+    ifd_offset = 8
+    data_offset = ifd_offset + 2 + 9 * 12 + 4
+    entries = (
+        (256, 4, 1, width),
+        (257, 4, 1, height),
+        (258, 3, 1, 8),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (273, 4, 1, data_offset),
+        (277, 3, 1, 1),
+        (278, 4, 1, height),
+        (279, 4, 1, len(pixels)),
+    )
+    result = bytearray(b"MM\0\x2a" + struct.pack(">I", ifd_offset))
+    result += struct.pack(">H", len(entries))
+    for tag, kind, count, value in entries:
+        packed = struct.pack(">HHI", tag, kind, count)
+        if kind == 3:
+            packed += struct.pack(">H", value) + b"\0\0"
+        else:
+            packed += struct.pack(">I", value)
+        result += packed
+    result += struct.pack(">I", 0)
+    result += pixels
+    return bytes(result)
+
+
+def mpo_from_jpeg(jpeg):
+    mpf = bytearray(b"MPF\0II\x2a\0" + struct.pack("<I", 8))
+    mpf += struct.pack("<H", 1)
+    mpf += struct.pack("<HHII", 0xb002, 7, 16, 30)
+    mpf += struct.pack("<I", 0)
+    mpf += b"\0" * 4
+    mpf += struct.pack("<IIII", 0, 0, 0, 0)
+    payload = bytes(mpf)
+    app2 = b"\xff\xe2" + struct.pack(">H", len(payload) + 2) + payload
+    return jpeg[:2] + app2 + jpeg[2:]
+
+
+def static_gif(width=1, height=1):
+    palette = b"\xff\xff\xff\0\0\0"
+    codes = [4, 0, 5]
+    accumulator = 0
+    bit_count = 0
+    code_size = 3
+    next_code = 6
+    packed = bytearray()
+    def emit(code):
+        nonlocal accumulator, bit_count
+        accumulator |= code << bit_count
+        bit_count += code_size
+        while bit_count >= 8:
+            packed.append(accumulator & 0xff)
+            accumulator >>= 8
+            bit_count -= 8
+    for code_index, code in enumerate(codes):
+        if code == 4:
+            code_size = 3
+            next_code = 6
+        emit(code)
+        if code_index:
+            if code != 5:
+                next_code += 1
+                if next_code == (1 << code_size) and code_size < 12:
+                    code_size += 1
+    if bit_count:
+        packed.append(accumulator & 0xff)
+    return (b"GIF89a" + struct.pack("<HH", width, height) +
+            b"\x80\0\0" + palette +
+            b"\x2c" + struct.pack("<HHHH", 0, 0, width, height) + b"\0" +
+            b"\x02" + bytes((len(packed),)) + bytes(packed) + b"\0\x3b")
+
+
 def jpeg_with_icc(data, profile, incomplete=False):
     parts = [profile[index:index + 65519] for index in range(0, len(profile), 65519)]
     count = len(parts) + int(incomplete)
@@ -151,6 +257,63 @@ class FormatTests(unittest.TestCase):
     def make_jpeg(self, kind="gray", width=32, height=8, progressive=False):
         subprocess.run([str(self.generator), str(self.image), kind, str(width), str(height),
                         "progressive" if progressive else "baseline"], check=True)
+
+    def test_mpo_tiff_and_static_gif_content_dispatch(self):
+        self.make_jpeg(kind="rgb", width=2, height=2)
+        mpo = mpo_from_jpeg(self.image.read_bytes())
+        self.image.write_bytes(mpo)
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        for data in (little_endian_tiff(2, 2), big_endian_tiff(2, 2)):
+            with self.subTest(tiff_endian=data[:2]):
+                self.image.write_bytes(data)
+                result = self.convert()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.image.write_bytes(static_gif())
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        animated = (static_gif()[:-1] + b"\x2c" +
+                    struct.pack("<HHHH", 0, 0, 1, 1) + b"\0" +
+                    b"\x02\x02\x04\x05\0\x3b")
+        self.image.write_bytes(animated)
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"more than one image block", result.stderr)
+
+        self.image.write_bytes(static_gif()[:-4])
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_mpo_truncated_and_invalid_mp_entries_are_rejected(self):
+        self.make_jpeg(kind="rgb", width=2, height=2)
+        mpo = bytearray(mpo_from_jpeg(self.image.read_bytes()))
+        mpf = mpo.find(b"MPF\0")
+        mpo[mpf + 20:mpf + 24] = b"\xff\xff\xff\xff"
+        self.image.write_bytes(mpo)
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+
+        plain_jpeg = self.image.read_bytes()
+        self.make_jpeg(kind="rgb", width=2, height=2)
+        plain_jpeg = self.image.read_bytes()
+        self.image.write_bytes(plain_jpeg)
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tiff_thumbnail_is_native_bounded_png(self):
+        data = little_endian_tiff(128, 64)
+        self.image.write_bytes(data)
+        thumbnail = self.directory / "thumbnail.png"
+        result = subprocess.run([str(self.exe), "--thumbnail", str(self.image),
+                                 str(thumbnail), "512"], capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = thumbnail.read_bytes()
+        self.assertTrue(body.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertLessEqual(len(body), 4 * 1024 * 1024)
 
     def test_webp_still_image_and_transparency(self):
         subprocess.run([str(self.webp_generator), str(self.image)], check=True)
@@ -315,8 +478,10 @@ class FormatTests(unittest.TestCase):
         self.assertNotEqual(self.dimensions().returncode, 0)
         self.image.write_bytes((ROOT / "tests/fixtures/heif/unsupported.avif").read_bytes())
         result = self.dimensions()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"HEVC is required", result.stderr)
+        if result.returncode == 0:
+            self.assertEqual(result.stdout, b"4 2\n")
+        else:
+            self.assertIn(b"AV1 decoder", result.stderr)
 
     def test_heif_malformed_icc_is_reported_only_when_managed(self):
         fixture = bytearray((ROOT / "tests/fixtures/heif/icc.heic").read_bytes())
