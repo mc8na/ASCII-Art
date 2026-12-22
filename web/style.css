@@ -22,6 +22,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .message:focus-visible { outline: 3px solid #e99945; outline-offset: 2px; }
 .file-input { display: block; width: 100%; max-width: 16rem; margin-top: .5rem; font: inherit; color: #53636b; font-size: .8rem; }
 .file-input::file-selector-button { padding: .35rem .5rem; border: 1px solid #b7c8c6; border-radius: 5px; background: white; color: #304c4c; cursor: pointer; }
+.folder-picker-button { padding: .35rem .5rem; border-radius: 5px; font-size: .8rem; }
 .workspace { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 1.25rem; margin-top: 1.25rem; }
 .panel { background: white; border: 1px solid #e0e7e9; border-radius: 12px; padding: 1.4rem; min-width: 0; }
 .panel-heading { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }

@@ -130,7 +130,8 @@ is separate from PDF generation and cached by source and saved settings; unsaved
 edits and later variant selection do not start conversion. Failed previews can
 be retried without affecting saved settings or PDF generation.
 Variants can be added, duplicated, renamed, and removed. Batch and
-per-variant destinations are available for browser downloads or a local folder.
+per-variant destinations are available for browser downloads or a local folder
+selected with the system folder chooser.
 Filename conflicts are detected within a batch and against existing local PDFs.
 Generation runs variants sequentially through the existing CLI with argument
 arrays. Completed PDFs can be previewed and downloaded individually or as a ZIP;

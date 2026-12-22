@@ -205,14 +205,8 @@
         <div class="radio-row">
           <label><input type="radio" name="batch-destination" value="browser" checked> Browser downloads</label>
           <label><input type="radio" name="batch-destination" value="folder"> Local folder</label>
+          <button id="choose-folder" class="secondary folder-picker-button" type="button" hidden>Choose Folder</button>
         </div>
-        <div id="folder-controls" class="field-grid" hidden>
-          <label class="field" for="folder-path">Local folder
-            <input id="folder-path" type="text" placeholder="/Users/name/Desktop/PDFs" autocomplete="off">
-          </label>
-          <button id="choose-folder" class="secondary" type="button">Choose folder…</button>
-        </div>
-        <p id="folder-status" class="muted"></p>
       </fieldset>
       <fieldset>
         <legend>Variants</legend>

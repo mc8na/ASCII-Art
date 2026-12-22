@@ -1877,7 +1877,7 @@ class Handler(BaseHTTPRequestHandler):
                     chosen = result.stdout.strip()
                 else:
                     raise ValueError(
-                        "No native folder chooser is available. Enter an absolute local folder path."
+                        "No native folder chooser is available on this system."
                     )
                 self.json_response(200, {"folder": str(self.server.session.validate_folder(chosen))})
                 return

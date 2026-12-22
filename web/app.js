@@ -1115,7 +1115,7 @@ function renderVariantFiles() {
         try {
           const payload = { mode: destination.value };
           if (destination.value === "folder") {
-            const folder = prompt("Local destination folder", $("folder-path").value || "");
+            const folder = await chooseLocalFolder();
             if (!folder) { destination.value = variant.destination?.mode || "batch"; return; }
             payload.folder = folder;
           }
@@ -1138,6 +1138,16 @@ function renderVariantFiles() {
   }
 }
 
+async function chooseLocalFolder() {
+  const response = await request("/api/folders/choose", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const data = await response.json();
+  return data.canceled ? null : data.folder;
+}
+
 async function setBatchDestination(mode, folder) {
   const requestId = ++destinationRequestSequence;
   const payload = { mode };
@@ -1153,8 +1163,6 @@ async function setBatchDestination(mode, folder) {
     clearPersistentError("batch-destination");
     clearPersistentError("folder-selection");
     syncBatchDestinationControls(savedBatchDestination);
-    $("folder-status").textContent = data.mode === "folder" ?
-      `Batch folder: ${data.folder}` : "Browser downloads are used.";
     renderVariantFiles();
     message("Batch destination updated.", true);
     return data;
@@ -1169,10 +1177,7 @@ async function setBatchDestination(mode, folder) {
 function syncBatchDestinationControls(destination) {
   const radio = document.querySelector(`input[name="batch-destination"][value="${destination.mode}"]`);
   if (radio) radio.checked = true;
-  $("folder-controls").hidden = destination.mode !== "folder";
-  if (destination.folder) $("folder-path").value = destination.folder;
-  $("folder-status").textContent = destination.mode === "folder" ?
-    `Batch folder: ${destination.folder || $("folder-path").value}` : "Browser downloads are used.";
+  $("choose-folder").hidden = destination.mode !== "folder";
 }
 
 async function checkCollisions() {
@@ -1313,38 +1318,26 @@ $("remove-variant").addEventListener("click", async () => {
 });
 for (const radio of document.querySelectorAll('input[name="batch-destination"]')) {
   radio.addEventListener("change", async () => {
-    $("folder-controls").hidden = radio.value !== "folder";
     if (radio.value === "browser") {
       try { await setBatchDestination("browser"); }
       catch (_) { /* The keyed error remains; the controls reflect saved state. */ }
+    } else {
+      $("choose-folder").hidden = false;
     }
   });
 }
 $("choose-folder").addEventListener("click", async () => {
   try {
-    const manual = $("folder-path").value.trim();
-    const response = await request("/api/folders/choose", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(manual ? { folder: manual } : {}),
-    });
-    const data = await response.json();
-    if (data.canceled) {
+    const folder = await chooseLocalFolder();
+    if (!folder) {
       clearPersistentError("folder-selection");
+      syncBatchDestinationControls(savedBatchDestination);
       return;
     }
-    $("folder-path").value = data.folder;
-    await setBatchDestination("folder", data.folder);
+    await setBatchDestination("folder", folder);
   } catch (error) {
+    syncBatchDestinationControls(savedBatchDestination);
     persistentError("folder-selection", error.message);
-  }
-});
-$("folder-path").addEventListener("change", async () => {
-  if (!$("folder-path").value.trim()) return;
-  try {
-    await setBatchDestination("folder", $("folder-path").value.trim());
-  } catch (error) {
-    persistentError("batch-destination", `Unable to update batch destination: ${error.message}`);
   }
 });
 $("check-collisions").addEventListener("click", checkCollisions);
