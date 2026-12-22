@@ -510,11 +510,13 @@ async function loadThumbnail(image) {
   const settings = image.variant?.settings || {};
   const autoOrient = Boolean(settings.auto_orient && !settings.use_stored_orientation);
   const colorManaged = Boolean(settings.color_managed && !settings.retry_without_color_profile);
-  const isHeif = image.media_type === "image/heif";
-  const mode = isHeif ? `${autoOrient}:${colorManaged}` : "source";
+  const supportsNativeMetadata = image.media_type !== "image/x-portable-pixmap";
+  const mode = supportsNativeMetadata ? `${autoOrient}:${colorManaged}` : "source";
   if (thumbnailModes.get(image.id) === mode) return;
   thumbnailModes.set(image.id, mode);
-  const query = isHeif ? `?auto_orient=${Number(autoOrient)}` : "";
+  const query = supportsNativeMetadata
+    ? `?auto_orient=${Number(autoOrient)}&color_managed=${Number(colorManaged)}`
+    : "";
   try {
     const response = await request(`/api/images/${image.id}/source${query}`);
     const objectUrl = URL.createObjectURL(await response.blob());

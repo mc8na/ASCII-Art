@@ -25,6 +25,7 @@
 #include <libheif/heif_items.h>
 #include <libheif/heif_properties.h>
 #include <libheif/heif_sequences.h>
+#include <tiffio.h>
 #include <lcms2.h>
 #include <libexif/exif-data.h>
 #include <libexif/exif-entry.h>
@@ -59,6 +60,7 @@ typedef struct {
     const char *thumbnailPath;
     size_t thumbnailMaxEdge;
     bool thumbnailWritten;
+    unsigned char *thumbnailPixels;
 } Image;
 
 typedef struct {
@@ -174,6 +176,18 @@ static bool startImage(Image *img)
         fprintf(stderr, "Unable to create temporary image data: %s\n", strerror(errno));
         return false;
     }
+    if (img->thumbnailPath) {
+        if (img->width > SIZE_MAX / img->height ||
+            img->width * img->height > SIZE_MAX / 4) {
+            fprintf(stderr, "Unable to allocate thumbnail raster: image is too large\n");
+            return false;
+        }
+        img->thumbnailPixels = calloc(img->width * img->height, 4);
+        if (!img->thumbnailPixels) {
+            fprintf(stderr, "Unable to allocate thumbnail raster\n");
+            return false;
+        }
+    }
     if (img->colorAware) {
         img->rgb = tmpfile();
         if (!img->rgb) {
@@ -235,6 +249,13 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
             }
         }
         size_t index = outputY * img->width + outputX;
+        if (img->thumbnailPixels) {
+            unsigned char *pixel = img->thumbnailPixels + index * 4;
+            pixel[0] = r > 255u ? 255u : (unsigned char)r;
+            pixel[1] = g > 255u ? 255u : (unsigned char)g;
+            pixel[2] = b > 255u ? 255u : (unsigned char)b;
+            pixel[3] = 255u;
+        }
         if (img->autoOrient && img->orientation != 1) {
             if (index > (size_t)INT64_MAX / sizeof(uint32_t) ||
                 fseeko(img->luminance, (off_t)(index * sizeof(uint32_t)), SEEK_SET) != 0) {
@@ -665,8 +686,11 @@ typedef bool (*Decoder)(FILE *, const char *, Image *, bool);
 
 static bool readPNG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readJPEG(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readMPO(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readTIFF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
+static bool readGIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly);
 static bool writePPMThumbnail(const char *filename, const Image *img);
 
 typedef struct {
@@ -677,7 +701,8 @@ typedef struct {
 
 static bool writeHEIFThumbnail(const char *filename, const Image *img,
                                const uint8_t *pixels, size_t stride,
-                               bool premultiplied, ColorTransform *color)
+                               bool premultiplied, bool bottomUp,
+                               ColorTransform *color)
 {
     size_t width = img->width, height = img->height;
     if (width > img->thumbnailMaxEdge || height > img->thumbnailMaxEdge) {
@@ -752,6 +777,8 @@ static bool writeHEIFThumbnail(const char *filename, const Image *img,
                 default: break;
                 }
             }
+            if (bottomUp)
+                sourceY = img->sourceHeight - 1 - sourceY;
             const uint8_t *pixel = pixels + sourceY * stride + sourceX * 4;
             uint32_t alpha = pixel[3], rgb[3] = {pixel[0], pixel[1], pixel[2]};
             if (premultiplied && alpha) {
@@ -790,7 +817,8 @@ failed:
 static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
 {
     static const struct { int first; Decoder decode; } decoders[] = {
-        { 'P', readPPM }, { 0x89, readPNG }, { 0xff, readJPEG }, { 'R', readWebP }
+        { 'P', readPPM }, { 0x89, readPNG }, { 'R', readWebP },
+        { 'G', readGIF }, { 'I', readTIFF }, { 'M', readTIFF }
     };
     FILE *fp = fopen(filename, "rb");
     bool success = false;
@@ -798,8 +826,31 @@ static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
         fprintf(stderr, "Unable to open file '%s'\n", filename);
         return false;
     }
-    int first = getc(fp);
-    if (first != EOF && ungetc(first, fp) != EOF) {
+    unsigned char signature[12] = {0};
+    size_t signatureSize = fread(signature, 1, sizeof(signature), fp);
+    for (size_t i = signatureSize; i > 0; --i)
+        ungetc(signature[i - 1], fp);
+    if (signatureSize >= 2 && signature[0] == 0xff && signature[1] == 0xd8) {
+        success = readMPO(fp, filename, img, dimensionsOnly);
+        goto decoded;
+    }
+    if (signatureSize >= 12 && memcmp(signature + 4, "ftyp", 4) == 0) {
+        success = readHEIF(fp, filename, img, dimensionsOnly);
+        goto decoded;
+    }
+    if (signatureSize >= 4 &&
+        ((signature[0] == 'I' && signature[1] == 'I' && signature[2] == 0x2a && signature[3] == 0) ||
+         (signature[0] == 'M' && signature[1] == 'M' && signature[2] == 0 && signature[3] == 0x2a))) {
+        success = readTIFF(fp, filename, img, dimensionsOnly);
+        goto decoded;
+    }
+    if (signatureSize >= 6 &&
+        ((memcmp(signature, "GIF87a", 6) == 0) || (memcmp(signature, "GIF89a", 6) == 0))) {
+        success = readGIF(fp, filename, img, dimensionsOnly);
+        goto decoded;
+    }
+    int first = signatureSize ? signature[0] : EOF;
+    if (first != EOF) {
         for (size_t i = 0; i < sizeof(decoders) / sizeof(decoders[0]); ++i) {
             if (first == decoders[i].first) {
                 success = decoders[i].decode(fp, filename, img, dimensionsOnly);
@@ -807,15 +858,22 @@ static bool readImage(const char *filename, Image *img, bool dimensionsOnly)
             }
         }
     }
-    if (first != EOF) {
-        success = readHEIF(fp, filename, img, dimensionsOnly);
-        goto decoded;
-    }
     reportImageReadError(fp, filename, "Invalid image format in");
 decoded:
     if (!success)
         goto done;
     if (img->thumbnailPath) {
+        if (!img->thumbnailWritten && img->thumbnailPixels) {
+            bool savedAutoOrient = img->autoOrient;
+            img->autoOrient = false;
+            ColorTransform plain = {0};
+            img->thumbnailWritten = writeHEIFThumbnail(img->thumbnailPath, img,
+                                                        img->thumbnailPixels,
+                                                        img->width * 4, false, false, &plain);
+            img->autoOrient = savedAutoOrient;
+        }
+        free(img->thumbnailPixels);
+        img->thumbnailPixels = NULL;
         success = img->thumbnailWritten;
         goto done;
     }
@@ -839,6 +897,10 @@ decoded:
     success = true;
 
 done:
+    if (img->thumbnailPixels) {
+        free(img->thumbnailPixels);
+        img->thumbnailPixels = NULL;
+    }
     if (fclose(fp) != 0) {
         fprintf(stderr, "Error closing input file '%s'\n", filename);
         success = false;
@@ -1071,6 +1133,235 @@ cleanup:
     return success;
 }
 
+static bool readMPO(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
+{
+    unsigned char *data = NULL;
+    size_t size = 0, capacity = 0;
+    unsigned char chunk[16384];
+    for (;;) {
+        size_t count = fread(chunk, 1, sizeof(chunk), fp);
+        if (count > SIZE_MAX - size) {
+            fprintf(stderr, "MPO image is too large\n");
+            free(data);
+            return false;
+        }
+        if (size + count > capacity) {
+            size_t next = capacity ? capacity : sizeof(chunk);
+            while (next < size + count) {
+                if (next > SIZE_MAX / 2) { next = size + count; break; }
+                next *= 2;
+            }
+            if (next > 512u * 1024u * 1024u) {
+                fprintf(stderr, "MPO image exceeds the 512 MiB native input limit\n");
+                free(data);
+                return false;
+            }
+            unsigned char *larger = realloc(data, next);
+            if (!larger) {
+                fprintf(stderr, "Unable to allocate memory for MPO image\n");
+                free(data);
+                return false;
+            }
+            data = larger;
+            capacity = next;
+        }
+        if (count) memcpy(data + size, chunk, count);
+        size += count;
+        if (count < sizeof(chunk)) {
+            if (ferror(fp)) {
+                reportImageReadError(fp, filename, "Error reading image");
+                free(data);
+                return false;
+            }
+            if (feof(fp)) break;
+        }
+    }
+    if (size < 4 || data[0] != 0xff || data[1] != 0xd8) {
+        fprintf(stderr, "Invalid MPO/JPEG image in '%s'\n", filename);
+        free(data);
+        return false;
+    }
+
+    size_t mpfSegment = 0;
+    for (size_t pos = 2; pos + 4 <= size;) {
+        if (data[pos] != 0xff) { pos++; continue; }
+        if (pos + 2 > size) break;
+        unsigned int marker = data[pos + 1];
+        pos += 2;
+        if (marker == 0xda || marker == 0xd9) break;
+        if (pos + 2 > size) break;
+        size_t segmentSize = ((size_t)data[pos] << 8) | data[pos + 1];
+        if (segmentSize < 2 || pos + segmentSize > size) {
+            fprintf(stderr, "Invalid or truncated MPO structure in '%s'\n", filename);
+            free(data);
+            return false;
+        }
+        if (marker == 0xe2 && segmentSize >= 6 &&
+            memcmp(data + pos + 2, "MPF\0", 4) == 0) {
+            mpfSegment = pos + 2;
+            break;
+        }
+        pos += segmentSize;
+    }
+    if (!mpfSegment) {
+        FILE *jpeg = fmemopen(data, size, "rb");
+        if (!jpeg) {
+            fprintf(stderr, "Unable to open JPEG frame from MPO container\n");
+            free(data);
+            return false;
+        }
+        bool success = readJPEG(jpeg, filename, img, dimensionsOnly);
+        fclose(jpeg);
+        free(data);
+        return success;
+    }
+
+    size_t mpfPayloadSize = 0;
+    for (size_t pos = 2; pos + 4 <= size;) {
+        if (data[pos] != 0xff) { pos++; continue; }
+        unsigned int marker = data[pos + 1]; pos += 2;
+        if (marker == 0xda || marker == 0xd9) break;
+        if (pos + 2 > size) break;
+        size_t segmentSize = ((size_t)data[pos] << 8) | data[pos + 1];
+        if (marker == 0xe2 && pos + segmentSize <= size &&
+            memcmp(data + pos + 2, "MPF\0", 4) == 0) {
+            mpfPayloadSize = segmentSize - 2;
+            break;
+        }
+        pos += segmentSize;
+    }
+    unsigned char *mpf = data + mpfSegment;
+    size_t mpfSize = mpfPayloadSize;
+    if (mpfSize < 8 || memcmp(mpf, "MPF\0", 4) != 0) {
+        fprintf(stderr, "Invalid MPO MPF header in '%s'\n", filename);
+        free(data); return false;
+    }
+    bool little = mpf[4] == 'I' && mpf[5] == 'I';
+    bool big = mpf[4] == 'M' && mpf[5] == 'M';
+    if (!little && !big) {
+        fprintf(stderr, "Invalid MPO MPF byte order in '%s'\n", filename);
+        free(data); return false;
+    }
+#define MP16O(off) (little ? ((uint16_t)mpf[(off)] | ((uint16_t)mpf[(off)+1] << 8)) : \
+                             ((uint16_t)mpf[(off)+1] | ((uint16_t)mpf[(off)] << 8)))
+#define MP32O(off) (little ? ((uint32_t)mpf[(off)] | ((uint32_t)mpf[(off)+1] << 8) | \
+                             ((uint32_t)mpf[(off)+2] << 16) | ((uint32_t)mpf[(off)+3] << 24)) : \
+                             ((uint32_t)mpf[(off)+3] | ((uint32_t)mpf[(off)+2] << 8) | \
+                              ((uint32_t)mpf[(off)+1] << 16) | ((uint32_t)mpf[(off)] << 24)))
+    if (MP16O(6) != 42) {
+        fprintf(stderr, "Invalid MPO MPF TIFF signature in '%s'\n", filename);
+        free(data); return false;
+    }
+    uint32_t rootOffset = MP32O(8);
+    if ((size_t)rootOffset > mpfSize - 4 || mpfSize - rootOffset < 2) {
+        fprintf(stderr, "Invalid MPO MPF IFD offset in '%s'\n", filename);
+        free(data); return false;
+    }
+    unsigned char *tiffBase = mpf;
+    size_t baseOffset = 4;
+    uint16_t entries = MP16O(baseOffset + rootOffset);
+    uint32_t entryOffset = baseOffset + rootOffset + 2;
+    if (entryOffset > mpfSize || entries > (mpfSize - entryOffset) / 12) {
+        fprintf(stderr, "Invalid MPO MPF IFD in '%s'\n", filename);
+        free(data); return false;
+    }
+    uint32_t mpEntryOffset = 0, mpEntryCount = 0;
+    bool sawEntryTag = false;
+    for (uint16_t i = 0; i < entries; ++i) {
+        uint32_t off = entryOffset + i * 12;
+        uint16_t tag = MP16O(off);
+        uint16_t type = MP16O(off + 2);
+        uint32_t count = MP32O(off + 4);
+        if (tag == 0xb002) {
+            if (type != 7 && type != 1) {
+                fprintf(stderr, "Invalid MPO MP entry type in '%s'\n", filename);
+                free(data); return false;
+            }
+            if (!count || (count % 16u) != 0) {
+                fprintf(stderr, "Invalid or incomplete MPO MPF structure in '%s'\n", filename);
+                free(data); return false;
+            }
+            sawEntryTag = true;
+            mpEntryCount = count / 16u;
+            mpEntryOffset = MP32O(off + 8);
+        }
+    }
+#undef MP16O
+#undef MP32O
+    if (!sawEntryTag || !mpEntryCount || mpEntryOffset > mpfSize) {
+        fprintf(stderr, "Invalid or incomplete MPO MPF structure in '%s'\n", filename);
+        free(data); return false;
+    }
+
+    bool littleEntry = little;
+    uint32_t selectedOffset = 0, selectedSize = 0;
+    uint32_t nextSecondaryOffset = 0;
+    bool selected = false;
+    if (mpEntryOffset > mpfSize - 4u) {
+        fprintf(stderr, "Invalid MPO MP entry table offset in '%s'\n", filename);
+        free(data); return false;
+    }
+    uint32_t entryBase = 4u + mpEntryOffset;
+    if (entryBase > mpfSize || mpEntryCount > (mpfSize - entryBase) / 16u) {
+        fprintf(stderr, "Truncated MPO MP entry table in '%s'\n", filename);
+        free(data); return false;
+    }
+    for (uint32_t i = 0; i < mpEntryCount; ++i) {
+        uint32_t off = entryBase + i * 16u;
+        if ((size_t)off > mpfSize || mpfSize - (size_t)off < 16u) {
+            fprintf(stderr, "Truncated MPO MP entry table in '%s'\n", filename);
+            free(data); return false;
+        }
+        uint32_t frameOffset = littleEntry ?
+            ((uint32_t)tiffBase[off] | ((uint32_t)tiffBase[off+1] << 8) |
+             ((uint32_t)tiffBase[off+2] << 16) | ((uint32_t)tiffBase[off+3] << 24)) :
+            ((uint32_t)tiffBase[off+3] | ((uint32_t)tiffBase[off+2] << 8) |
+             ((uint32_t)tiffBase[off+1] << 16) | ((uint32_t)tiffBase[off] << 24));
+        uint32_t frameSize = littleEntry ?
+            ((uint32_t)tiffBase[off+4] | ((uint32_t)tiffBase[off+5] << 8) |
+             ((uint32_t)tiffBase[off+6] << 16) | ((uint32_t)tiffBase[off+7] << 24)) :
+            ((uint32_t)tiffBase[off+7] | ((uint32_t)tiffBase[off+6] << 8) |
+             ((uint32_t)tiffBase[off+5] << 16) | ((uint32_t)tiffBase[off+4] << 24));
+        if ((size_t)frameOffset > size) {
+            fprintf(stderr, "Invalid MPO JPEG frame bounds in '%s'\n", filename);
+            free(data); return false;
+        }
+        if (frameSize && ((size_t)frameSize > size - (size_t)frameOffset)) {
+            fprintf(stderr, "Invalid MPO JPEG frame bounds in '%s'\n", filename);
+            free(data); return false;
+        }
+        if (i == 0) {
+            selectedOffset = frameOffset;
+            selectedSize = frameSize;
+            selected = true;
+        } else if (!nextSecondaryOffset && frameOffset > selectedOffset) {
+            nextSecondaryOffset = frameOffset;
+        }
+    }
+    if (selected && selectedSize == 0) {
+        if (selectedOffset == 0 && nextSecondaryOffset > 0)
+            selectedSize = nextSecondaryOffset;
+        else if (selectedOffset == 0)
+            selectedSize = size;
+    }
+    if (!selected || selectedOffset != 0 || (size_t)selectedSize < 4 ||
+        (size_t)selectedSize > size - (size_t)selectedOffset ||
+        data[selectedOffset] != 0xff ||
+        data[selectedOffset + 1] != 0xd8) {
+        fprintf(stderr, "Invalid MPO primary JPEG frame in '%s'\n", filename);
+        free(data); return false;
+    }
+    FILE *jpeg = fmemopen(data + selectedOffset, selectedSize, "rb");
+    if (!jpeg) {
+        fprintf(stderr, "Unable to open MPO primary JPEG frame\n");
+        free(data); return false;
+    }
+    bool success = readJPEG(jpeg, filename, img, dimensionsOnly);
+    fclose(jpeg);
+    free(data);
+    return success;
+}
+
 typedef struct {
     struct jpeg_error_mgr base;
     jmp_buf jump;
@@ -1272,6 +1563,541 @@ cleanup:
     return success;
 }
 
+typedef struct {
+    unsigned char *data;
+    size_t size;
+    size_t position;
+} TIFFMemory;
+
+static tsize_t tiffMemoryRead(thandle_t handle, void *buffer, tsize_t count)
+{
+    TIFFMemory *memory = (TIFFMemory *)handle;
+    if (memory->position >= memory->size)
+        return 0;
+    size_t available = memory->size - memory->position;
+    size_t take = (size_t)count < available ? (size_t)count : available;
+    memcpy(buffer, memory->data + memory->position, take);
+    memory->position += take;
+    return (tsize_t)take;
+}
+
+static tsize_t tiffMemoryWrite(thandle_t handle, void *buffer, tsize_t count)
+{
+    (void)handle; (void)buffer; (void)count;
+    return -1;
+}
+
+static toff_t tiffMemorySeek(thandle_t handle, toff_t offset, int whence)
+{
+    TIFFMemory *memory = (TIFFMemory *)handle;
+    if (offset < 0 && whence == SEEK_SET)
+        return (toff_t)-1;
+    size_t base;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = memory->position;
+    else if (whence == SEEK_END) base = memory->size;
+    else return (toff_t)-1;
+    if (base > memory->size)
+        return (toff_t)-1;
+    if (offset < 0 && (uint64_t)(-offset) > base)
+        return (toff_t)-1;
+    if (offset >= 0) {
+        size_t magnitude = (size_t)offset;
+        if (magnitude > memory->size - base)
+            return (toff_t)-1;
+        base += magnitude;
+    } else {
+        if (offset == (toff_t)INT64_MIN)
+            return (toff_t)-1;
+        size_t magnitude = (size_t)(-offset);
+        if (magnitude > base)
+            return (toff_t)-1;
+        base -= magnitude;
+    }
+    size_t next = base;
+    if (next > memory->size)
+        return (toff_t)-1;
+    memory->position = next;
+    return (toff_t)next;
+}
+
+static int tiffMemoryClose(thandle_t handle)
+{
+    (void)handle;
+    return 0;
+}
+
+static toff_t tiffMemorySize(thandle_t handle)
+{
+    TIFFMemory *memory = (TIFFMemory *)handle;
+    return (toff_t)memory->size;
+}
+
+static bool readTIFF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
+{
+    unsigned char chunk[16384];
+    unsigned char *data = NULL;
+    size_t size = 0, capacity = 0;
+    TIFF *tiff = NULL;
+    uint32_t *rgba = NULL;
+    ColorTransform color = {0};
+    bool success = false;
+    for (;;) {
+        size_t count = fread(chunk, 1, sizeof(chunk), fp);
+        if (count > SIZE_MAX - size) goto cleanup;
+        if (size + count > capacity) {
+            size_t next = capacity ? capacity : sizeof(chunk);
+            while (next < size + count) {
+                if (next > SIZE_MAX / 2) { next = size + count; break; }
+                next *= 2;
+            }
+            if (next > 512u * 1024u * 1024u) {
+                fprintf(stderr, "TIFF image exceeds the 512 MiB native input limit\n");
+                goto cleanup;
+            }
+            unsigned char *larger = realloc(data, next);
+            if (!larger) {
+                fprintf(stderr, "Unable to allocate memory for TIFF image\n");
+                goto cleanup;
+            }
+            data = larger; capacity = next;
+        }
+        if (count) memcpy(data + size, chunk, count);
+        size += count;
+        if (count < sizeof(chunk)) {
+            if (ferror(fp)) { reportImageReadError(fp, filename, "Error reading image"); goto cleanup; }
+            if (feof(fp)) break;
+        }
+    }
+    TIFFMemory memory = {data, size, 0};
+    tiff = TIFFClientOpen("input.tiff", "r", &memory, tiffMemoryRead,
+                          tiffMemoryWrite, tiffMemorySeek, tiffMemoryClose,
+                          tiffMemorySize, NULL, NULL);
+    if (!tiff) {
+        fprintf(stderr, "Invalid TIFF image in '%s'\n", filename);
+        goto cleanup;
+    }
+    if (TIFFNumberOfDirectories(tiff) != 1) {
+        fprintf(stderr, "Unsupported TIFF: multiple pages are not supported\n");
+        goto cleanup;
+    }
+    if (TIFFIsTiled(tiff)) {
+        fprintf(stderr, "Unsupported TIFF: tiled images are not supported\n");
+        goto cleanup;
+    }
+    uint32_t width = 0, height = 0;
+    uint16_t bits = 0, samples = 0, sampleFormat = 0, extra = 0, compression = 0, photometric = 0;
+    uint16_t planar = 1;
+    if (!TIFFGetField(tiff, TIFFTAG_IMAGEWIDTH, &width) ||
+        !TIFFGetField(tiff, TIFFTAG_IMAGELENGTH, &height) ||
+        !TIFFGetField(tiff, TIFFTAG_BITSPERSAMPLE, &bits) ||
+        !TIFFGetField(tiff, TIFFTAG_SAMPLESPERPIXEL, &samples) ||
+        !TIFFGetField(tiff, TIFFTAG_COMPRESSION, &compression) ||
+        !TIFFGetField(tiff, TIFFTAG_PHOTOMETRIC, &photometric)) {
+        fprintf(stderr, "Invalid TIFF image layout in '%s'\n", filename);
+        goto cleanup;
+    }
+    if (TIFFGetField(tiff, TIFFTAG_SAMPLEFORMAT, &sampleFormat))
+        ;
+    else
+        sampleFormat = 0;
+    uint16_t extraCount = 0;
+    uint16_t *extraTypes = NULL;
+    if (TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extraCount, &extraTypes))
+        extra = extraCount;
+    else
+        extra = 0;
+    if (TIFFGetField(tiff, TIFFTAG_PLANARCONFIG, &planar))
+        ;
+    else
+        planar = 1;
+    if (planar != 1) {
+        fprintf(stderr, "Unsupported TIFF: planar channel layouts are not supported\n");
+        goto cleanup;
+    }
+    if (sampleFormat == 3 || sampleFormat == 4) {
+        fprintf(stderr, "Unsupported TIFF: floating-point and exotic sample formats are not supported\n");
+        goto cleanup;
+    }
+    if ((bits != 8 && bits != 16) ||
+        (samples != 1 && samples != 2 && samples != 3 && samples != 4) ||
+        (photometric != 0 && photometric != 1 && photometric != 2 && photometric != 3) ||
+        extra > 1) {
+        fprintf(stderr, "Unsupported TIFF channel layout: only 8/16-bit grayscale, RGB, palette, and one alpha/extra channel are supported\n");
+        goto cleanup;
+    }
+    if (photometric == 3 && samples != 1) {
+        fprintf(stderr, "Unsupported TIFF palette channel layout\n");
+        goto cleanup;
+    }
+    if ((photometric == 0 || photometric == 1) && samples > 2) {
+        fprintf(stderr, "Unsupported TIFF grayscale channel layout\n");
+        goto cleanup;
+    }
+    if (photometric == 2 && (samples < 3 || samples > 4)) {
+        fprintf(stderr, "Unsupported TIFF RGB channel layout\n");
+        goto cleanup;
+    }
+    if (width == 0 || height == 0 || width > 50000000u || height > 50000000u ||
+        (size_t)width * height > 50000000u) {
+        fprintf(stderr, "TIFF image exceeds the 50 million pixel limit\n");
+        goto cleanup;
+    }
+    img->sourceWidth = width;
+    img->sourceHeight = height;
+    img->width = width;
+    img->height = height;
+    img->maxValue = 255;
+    img->orientation = 1;
+    if (img->autoOrient) {
+        uint16_t orientation = 1;
+        if (TIFFGetField(tiff, TIFFTAG_ORIENTATION, &orientation))
+            ;
+        else
+            orientation = 1;
+        if (orientation < 1 || orientation > 8) {
+            fprintf(stderr, "Invalid TIFF orientation metadata\n");
+            goto cleanup;
+        }
+        img->orientation = orientation;
+    }
+    if (img->colorManaged) {
+        void *profile = NULL;
+        uint32_t profileSize = 0;
+        if (TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &profileSize, &profile) &&
+            (!profile || profileSize == 0 || !startColorTransform(&color, profile, profileSize))) {
+            fprintf(stderr, "Invalid TIFF ICC profile\n");
+            goto cleanup;
+        }
+        if (!profile && !startColorTransform(&color, NULL, 0))
+            goto cleanup;
+    }
+    if (!prepareOrientation(img) || !validImageDimensions(img))
+        goto cleanup;
+    if (dimensionsOnly) { success = true; goto cleanup; }
+    if ((size_t)width * height > SIZE_MAX / sizeof(uint32_t)) {
+        fprintf(stderr, "Unable to allocate TIFF raster: image is too large\n");
+        goto cleanup;
+    }
+    rgba = (uint32_t *)malloc((size_t)width * height * sizeof(uint32_t));
+    if (!rgba) {
+        fprintf(stderr, "Unable to allocate TIFF raster\n");
+        goto cleanup;
+    }
+    if (!TIFFReadRGBAImage(tiff, width, height, rgba, 0)) {
+        fprintf(stderr, "Unable to decode TIFF image in '%s'\n", filename);
+        goto cleanup;
+    }
+    if (img->thumbnailPath) {
+        if (width * height > 50000000u) {
+            fprintf(stderr, "TIFF image exceeds the thumbnail pixel limit\n");
+            goto cleanup;
+        }
+        img->thumbnailWritten = writeHEIFThumbnail(img->thumbnailPath, img,
+                                                    (const uint8_t *)rgba,
+                                                    (size_t)width * 4, false, true, &color);
+        success = img->thumbnailWritten;
+        goto cleanup;
+    }
+    if (!startImage(img)) goto cleanup;
+    for (size_t y = 0; y < img->sourceHeight; ++y) {
+        for (size_t x = 0; x < img->sourceWidth; ++x) {
+            uint32_t abgr = rgba[(img->sourceHeight - 1 - y) * width + x];
+            uint32_t red = TIFFGetR(abgr), green = TIFFGetG(abgr), blue = TIFFGetB(abgr);
+            uint32_t alpha = TIFFGetA(abgr);
+            uint32_t rgb[3] = {red, green, blue};
+            transformPixel8(&color, rgb);
+            red = (rgb[0] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            green = (rgb[1] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            blue = (rgb[2] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            if (!stagePixelAt(img, x, y, red, green, blue)) goto cleanup;
+        }
+    }
+    success = true;
+cleanup:
+    free(rgba);
+    if (tiff) TIFFClose(tiff);
+    closeColorTransform(&color);
+    free(data);
+    return success;
+}
+
+static bool gifLZWDecode(const unsigned char *input, size_t inputSize,
+                         unsigned minimumCodeSize, unsigned char *output,
+                         size_t outputSize)
+{
+    unsigned clearCode = 1u << minimumCodeSize;
+    unsigned endCode = clearCode + 1u;
+    unsigned nextCode = endCode + 1u;
+    unsigned codeSize = minimumCodeSize + 1u;
+    unsigned prefixes[4096], suffixes[4096];
+    unsigned char stack[4096];
+    size_t bitPosition = 0, outputPosition = 0;
+    bool sawEndCode = false;
+    int oldCode = -1;
+    while (bitPosition + codeSize <= inputSize * 8u) {
+        unsigned code = 0;
+        for (unsigned bit = 0; bit < codeSize; ++bit)
+            code |= (unsigned)((input[(bitPosition + bit) / 8] >> ((bitPosition + bit) % 8)) & 1u) << bit;
+        bitPosition += codeSize;
+        if (code == clearCode) {
+            codeSize = minimumCodeSize + 1u;
+            nextCode = endCode + 1u;
+            oldCode = -1;
+            continue;
+        }
+        if (code == endCode) {
+            sawEndCode = true;
+            break;
+        }
+        if (oldCode < 0) {
+            if (code >= 256u) return false;
+            if (outputPosition >= outputSize) return false;
+            output[outputPosition++] = (unsigned char)code;
+            oldCode = (int)code;
+            continue;
+        }
+        unsigned inCode = code;
+        unsigned stackSize = 0;
+        if (code >= nextCode) {
+            if (code != nextCode) return false;
+            stack[stackSize++] = (unsigned char)oldCode;
+            inCode = (unsigned)oldCode;
+        }
+        while (inCode >= clearCode) {
+            if (inCode >= 4096u || stackSize >= sizeof(stack)) return false;
+            stack[stackSize++] = suffixes[inCode];
+            inCode = prefixes[inCode];
+        }
+        stack[stackSize++] = (unsigned char)inCode;
+        if (nextCode < 4096u) {
+            prefixes[nextCode] = (unsigned)oldCode;
+            suffixes[nextCode] = (unsigned char)inCode;
+            ++nextCode;
+            if (nextCode == (1u << codeSize) && codeSize < 12u)
+                ++codeSize;
+        }
+        while (stackSize) {
+            if (outputPosition >= outputSize) return false;
+            output[outputPosition++] = stack[--stackSize];
+        }
+        oldCode = (int)code;
+    }
+    if (!sawEndCode)
+        return false;
+    if (oldCode >= 0 && outputPosition != outputSize)
+        return false;
+    return outputPosition == outputSize;
+}
+
+static bool readGIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
+{
+    unsigned char chunk[16384], *data = NULL;
+    size_t size = 0, capacity = 0;
+    unsigned char *rgba = NULL, *lzwData = NULL;
+    ColorTransform color = {0};
+    bool success = false;
+    for (;;) {
+        size_t count = fread(chunk, 1, sizeof(chunk), fp);
+        if (count > SIZE_MAX - size) goto gifCleanup;
+        if (size + count > capacity) {
+            size_t next = capacity ? capacity : sizeof(chunk);
+            while (next < size + count) {
+                if (next > SIZE_MAX / 2) { next = size + count; break; }
+                next *= 2;
+            }
+            if (next > 512u * 1024u * 1024u) {
+                fprintf(stderr, "GIF image exceeds the 512 MiB native input limit\n");
+                goto gifCleanup;
+            }
+            unsigned char *larger = realloc(data, next);
+            if (!larger) { fprintf(stderr, "Unable to allocate memory for GIF image\n"); goto gifCleanup; }
+            data = larger; capacity = next;
+        }
+        if (count) memcpy(data + size, chunk, count);
+        size += count;
+        if (count < sizeof(chunk)) {
+            if (ferror(fp)) { reportImageReadError(fp, filename, "Error reading image"); goto gifCleanup; }
+            if (feof(fp)) break;
+        }
+    }
+    if (size < 13 || (memcmp(data, "GIF87a", 6) != 0 && memcmp(data, "GIF89a", 6) != 0)) {
+        fprintf(stderr, "Invalid GIF image in '%s'\n", filename);
+        goto gifCleanup;
+    }
+    uint16_t width = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+    uint16_t height = (uint16_t)data[8] | ((uint16_t)data[9] << 8);
+    uint8_t packed = data[10];
+    if (!width || !height || (size_t)width * height > 50000000u) {
+        fprintf(stderr, "GIF image exceeds the 50 million pixel limit or has invalid dimensions\n");
+        goto gifCleanup;
+    }
+    size_t pos = 13;
+    unsigned char *globalPalette = NULL;
+    size_t globalPaletteSize = 0;
+    if (packed & 0x80) {
+        globalPaletteSize = 3u * (1u << ((packed & 7u) + 1u));
+        if (pos + globalPaletteSize > size) { fprintf(stderr, "Truncated GIF palette in '%s'\n", filename); goto gifCleanup; }
+        globalPalette = data + pos;
+        pos += globalPaletteSize;
+    }
+    int transparentIndex = -1;
+    bool sawImage = false;
+    unsigned char localPacked = 0;
+    unsigned char *palette = globalPalette;
+    size_t paletteSize = globalPaletteSize;
+    unsigned char *interlaceDescriptor = NULL;
+    size_t imageLeft = 0, imageTop = 0, imageWidth = 0, imageHeight = 0;
+    bool interlace = false;
+    rgba = (unsigned char *)malloc((size_t)width * height * 4);
+    if (!rgba) { fprintf(stderr, "Unable to allocate GIF raster\n"); goto gifCleanup; }
+    for (size_t i = 0; i < (size_t)width * height * 4; i += 4) {
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 255;
+    }
+    for (; pos < size;) {
+        uint8_t block = data[pos++];
+        if (block == 0x3b) break;
+        if (block == 0x21) {
+            if (pos >= size) { fprintf(stderr, "Truncated GIF extension in '%s'\n", filename); goto gifCleanup; }
+            uint8_t label = data[pos++];
+            if (label == 0xf9) {
+                if (pos + 1 >= size) { fprintf(stderr, "Truncated GIF graphics control extension\n"); goto gifCleanup; }
+                uint8_t blockSize = data[pos++];
+                if (blockSize != 4 || pos + blockSize > size) { fprintf(stderr, "Invalid GIF graphics control extension\n"); goto gifCleanup; }
+                uint8_t gcePacked = data[pos];
+                if (gcePacked & 1) transparentIndex = data[pos + 3];
+                pos += blockSize;
+                if (pos < size && data[pos] == 0) pos++;
+            } else {
+                while (pos < size) {
+                    uint8_t subSize = data[pos++];
+                    if (!subSize) break;
+                    if (pos + subSize > size) { fprintf(stderr, "Truncated GIF extension in '%s'\n", filename); goto gifCleanup; }
+                    pos += subSize;
+                }
+            }
+            continue;
+        }
+        if (block != 0x2c) { fprintf(stderr, "Invalid GIF block in '%s'\n", filename); goto gifCleanup; }
+        if (sawImage) {
+            fprintf(stderr, "Animated GIF images are not supported: more than one image block/frame is present\n");
+            goto gifCleanup;
+        }
+        sawImage = true;
+        if (pos + 9 > size) { fprintf(stderr, "Truncated GIF image descriptor in '%s'\n", filename); goto gifCleanup; }
+        imageLeft = data[pos] | ((size_t)data[pos+1] << 8); pos += 2;
+        imageTop = data[pos] | ((size_t)data[pos+1] << 8); pos += 2;
+        imageWidth = data[pos] | ((size_t)data[pos+1] << 8); pos += 2;
+        imageHeight = data[pos] | ((size_t)data[pos+1] << 8); pos += 2;
+        localPacked = data[pos++];
+        interlace = (localPacked & 0x40) != 0;
+        if (imageLeft + imageWidth > width || imageTop + imageHeight > height || !imageWidth || !imageHeight) {
+            fprintf(stderr, "Invalid GIF image dimensions in '%s'\n", filename); goto gifCleanup;
+        }
+        if (localPacked & 0x80) {
+            paletteSize = 3u * (1u << ((localPacked & 7u) + 1u));
+            if (pos + paletteSize > size) { fprintf(stderr, "Truncated GIF local palette in '%s'\n", filename); goto gifCleanup; }
+            palette = data + pos; pos += paletteSize;
+        } else if (!paletteSize) {
+            fprintf(stderr, "GIF image has no palette in '%s'\n", filename); goto gifCleanup;
+        }
+        if (pos >= size) { fprintf(stderr, "Truncated GIF LZW data in '%s'\n", filename); goto gifCleanup; }
+        uint8_t minimumCodeSize = data[pos++];
+        if (minimumCodeSize < 2 || minimumCodeSize > 8) { fprintf(stderr, "Invalid GIF LZW minimum code size\n"); goto gifCleanup; }
+        size_t lzwSize = 0;
+        free(lzwData);
+        lzwData = NULL;
+        for (;;) {
+            if (pos >= size) { fprintf(stderr, "Truncated GIF LZW data in '%s'\n", filename); goto gifCleanup; }
+            uint8_t subSize = data[pos++];
+            if (!subSize) break;
+            if (subSize > SIZE_MAX - lzwSize || pos + subSize > size) {
+                fprintf(stderr, "Truncated GIF LZW data in '%s'\n", filename); goto gifCleanup;
+            }
+            unsigned char *larger = realloc(lzwData, lzwSize + subSize);
+            if (!larger) { fprintf(stderr, "Unable to allocate GIF LZW data\n"); goto gifCleanup; }
+            lzwData = larger;
+            memcpy(lzwData + lzwSize, data + pos, subSize);
+            lzwSize += subSize;
+            pos += subSize;
+        }
+        if (!lzwSize) { fprintf(stderr, "Invalid GIF LZW data in '%s'\n", filename); goto gifCleanup; }
+        size_t pixelCount = imageWidth * imageHeight;
+        unsigned char *indices = malloc(pixelCount);
+        if (!indices) { fprintf(stderr, "Unable to allocate GIF pixels\n"); goto gifCleanup; }
+        if (!gifLZWDecode(lzwData, lzwSize, minimumCodeSize, indices, pixelCount)) {
+            free(indices);
+            fprintf(stderr, "Invalid GIF LZW/palette data in '%s'\n", filename);
+            goto gifCleanup;
+        }
+        static const size_t passStarts[4] = {0, 4, 2, 1};
+        static const size_t passSteps[4] = {8, 8, 4, 2};
+        size_t index = 0;
+        for (size_t pass = 0; pass < (interlace ? 4u : 1u); ++pass) {
+            size_t y = interlace ? passStarts[pass] : 0;
+            size_t step = interlace ? passSteps[pass] : 1;
+            for (; y < imageHeight; y += step) {
+                for (size_t x = 0; x < imageWidth; ++x) {
+                    if (index >= pixelCount) { free(indices); fprintf(stderr, "Invalid GIF LZW data\n"); goto gifCleanup; }
+                    unsigned paletteIndex = indices[index++];
+                    if (paletteIndex * 3u + 2u >= paletteSize) {
+                        free(indices);
+                        fprintf(stderr, "Invalid GIF palette index in '%s'\n", filename);
+                        goto gifCleanup;
+                    }
+                    size_t canvasX = imageLeft + x, canvasY = imageTop + y;
+                    size_t canvasIndex = (canvasY * width + canvasX) * 4;
+                    rgba[canvasIndex] = palette[paletteIndex * 3u];
+                    rgba[canvasIndex + 1] = palette[paletteIndex * 3u + 1u];
+                    rgba[canvasIndex + 2] = palette[paletteIndex * 3u + 2u];
+                    rgba[canvasIndex + 3] = (int)paletteIndex == transparentIndex ? 0u : 255u;
+                }
+            }
+        }
+        if (index != pixelCount) {
+            free(indices);
+            fprintf(stderr, "Truncated GIF image data in '%s'\n", filename);
+            goto gifCleanup;
+        }
+        free(indices);
+        (void)interlaceDescriptor;
+    }
+    if (!sawImage) { fprintf(stderr, "GIF contains no image block in '%s'\n", filename); goto gifCleanup; }
+
+    img->width = width; img->height = height; img->sourceWidth = width; img->sourceHeight = height;
+    img->maxValue = 255; img->orientation = 1;
+    if (img->colorManaged && !startColorTransform(&color, NULL, 0)) goto gifCleanup;
+    if (!prepareOrientation(img) || !validImageDimensions(img)) goto gifCleanup;
+    if (dimensionsOnly) { success = true; goto gifCleanup; }
+    if (img->thumbnailPath) {
+        img->thumbnailWritten = writeHEIFThumbnail(img->thumbnailPath, img, rgba,
+                                                    (size_t)width * 4, false, false, &color);
+        success = img->thumbnailWritten;
+        goto gifCleanup;
+    }
+
+    if (!startImage(img)) goto gifCleanup;
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            size_t i = (y * width + x) * 4;
+            uint32_t alpha = rgba[i + 3], rgb[3] = {rgba[i], rgba[i + 1], rgba[i + 2]};
+            transformPixel8(&color, rgb);
+            uint32_t red = (rgb[0] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            uint32_t green = (rgb[1] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            uint32_t blue = (rgb[2] * alpha + 255u * (255u - alpha) + 127u) / 255u;
+            if (!stagePixelAt(img, x, y, red, green, blue)) goto gifCleanup;
+        }
+    }
+    success = true;
+
+gifCleanup:
+    free(lzwData);
+    free(rgba);
+    closeColorTransform(&color);
+    free(data);
+    return success;
+}
+
 static bool readWebP(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
 {
     unsigned char chunk[8192];
@@ -1436,7 +2262,7 @@ cleanup:
 static bool heifItemUsesHEVC(const heif_context *context, heif_item_id item,
                              unsigned int depth, size_t *remaining)
 {
-    if (!*remaining)
+    if (!remaining || !*remaining)
         return false;
     --*remaining;
     uint32_t type = heif_item_get_item_type(context, item);
@@ -1446,7 +2272,6 @@ static bool heifItemUsesHEVC(const heif_context *context, heif_item_id item,
                         type != heif_fourcc('i', 'd', 'e', 'n') &&
                         type != heif_fourcc('i', 'o', 'v', 'l')))
         return false;
-    bool found = false;
     for (int index = 0; index < INT_MAX; ++index) {
         uint32_t referenceType;
         heif_item_id *references = NULL;
@@ -1460,17 +2285,54 @@ static bool heifItemUsesHEVC(const heif_context *context, heif_item_id item,
         if (!references)
             return false;
         if (referenceType == heif_fourcc('d', 'i', 'm', 'g')) {
-            found = true;
             for (size_t child = 0; child < count; ++child) {
-                if (!heifItemUsesHEVC(context, references[child], depth + 1, remaining)) {
+                if (heifItemUsesHEVC(context, references[child], depth + 1, remaining)) {
                     heif_release_item_references(context, &references);
-                    return false;
+                    return true;
                 }
             }
         }
         heif_release_item_references(context, &references);
     }
-    return found;
+    return false;
+}
+
+static bool heifItemUsesAV1(const heif_context *context, heif_item_id item,
+                            unsigned int depth, size_t *remaining)
+{
+    if (!remaining || !*remaining)
+        return false;
+    --*remaining;
+    uint32_t type = heif_item_get_item_type(context, item);
+    if (type == heif_fourcc('a', 'v', '0', '1'))
+        return true;
+    if (depth >= 64 || (type != heif_fourcc('g', 'r', 'i', 'd') &&
+                        type != heif_fourcc('i', 'd', 'e', 'n') &&
+                        type != heif_fourcc('i', 'o', 'v', 'l')))
+        return false;
+    for (int index = 0; index < INT_MAX; ++index) {
+        uint32_t referenceType;
+        heif_item_id *references = NULL;
+        size_t count = heif_context_get_item_references(context, item, index,
+                                                         &referenceType, &references);
+        if (!count) {
+            if (references)
+                heif_release_item_references(context, &references);
+            break;
+        }
+        if (!references)
+            return false;
+        if (referenceType == heif_fourcc('d', 'i', 'm', 'g')) {
+            for (size_t child = 0; child < count; ++child) {
+                if (heifItemUsesAV1(context, references[child], depth + 1, remaining)) {
+                    heif_release_item_references(context, &references);
+                    return true;
+                }
+            }
+        }
+        heif_release_item_references(context, &references);
+    }
+    return false;
 }
 
 static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensionsOnly)
@@ -1483,7 +2345,7 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
     heif_decoding_options *options = NULL;
     heif_color_profile_nclx *nclx = NULL;
     ColorTransform color = {0};
-    bool success = false, hasICC = false;
+    bool success = false, hasICC = false, isAVIF = false;
     struct heif_error error;
 
     for (;;) {
@@ -1529,28 +2391,69 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
         fprintf(stderr, "Invalid image format in '%s'\n", filename);
         goto cleanup;
     }
+    uint64_t boxSize64 = (uint64_t)encoded[0] << 24 |
+                         (uint64_t)encoded[1] << 16 |
+                         (uint64_t)encoded[2] << 8 |
+                         (uint64_t)encoded[3];
+    size_t boxSize;
+    size_t brandStart;
+    if (boxSize64 == 1) {
+        if (size < 16)
+            goto cleanup;
+        boxSize64 = (uint64_t)encoded[8] << 56 | (uint64_t)encoded[9] << 48 |
+                    (uint64_t)encoded[10] << 40 | (uint64_t)encoded[11] << 32 |
+                    (uint64_t)encoded[12] << 24 | (uint64_t)encoded[13] << 16 |
+                    (uint64_t)encoded[14] << 8 | (uint64_t)encoded[15];
+        brandStart = 16;
+    } else {
+        brandStart = 8;
+    }
+    if (boxSize64 == 0)
+        boxSize64 = size;
+    if (boxSize64 < 16 || boxSize64 > size)
+        goto cleanup;
+    boxSize = (size_t)boxSize64;
+    if (boxSize - brandStart >= 4 &&
+        ((memcmp(encoded + brandStart, "avif", 4) == 0) ||
+         (memcmp(encoded + brandStart, "avis", 4) == 0)))
+        isAVIF = true;
+    for (size_t brandOffset = brandStart + 8;
+         brandOffset + 4 <= boxSize; brandOffset += 4) {
+        if (memcmp(encoded + brandOffset, "avif", 4) == 0 ||
+            memcmp(encoded + brandOffset, "avis", 4) == 0)
+            isAVIF = true;
+    }
     context = heif_context_alloc();
     if (!context) {
-        fprintf(stderr, "Unable to allocate HEIF decoder\n");
+        fprintf(stderr, "Unable to allocate %s decoder\n", isAVIF ? "AVIF" : "HEIF");
         goto cleanup;
     }
     error = heif_context_read_from_memory_without_copy(context, encoded, size, NULL);
     if (error.code != heif_error_Ok) {
-        fprintf(stderr, "Invalid HEIF image in '%s': %s\n", filename, error.message);
+        fprintf(stderr, "Invalid %s image in '%s': %s\n", isAVIF ? "AVIF" : "HEIF", filename, error.message);
+        goto cleanup;
+    }
+    if (isAVIF && heif_context_has_sequence(context)) {
+        fprintf(stderr, "AVIF sequence is not supported; only a designated primary still image is accepted: '%s'\n", filename);
         goto cleanup;
     }
     error = heif_context_get_primary_image_handle(context, &handle);
     if (error.code != heif_error_Ok || !handle) {
         if (heif_context_has_sequence(context)) {
-            fprintf(stderr, "HEIF sequence has no primary still image: '%s'\n", filename);
+            fprintf(stderr, "%s sequence has no primary still image: '%s'\n", isAVIF ? "AVIF" : "HEIF", filename);
         } else {
-            fprintf(stderr, "Unable to read HEIF primary still image: %s\n", error.message);
+            fprintf(stderr, "Unable to read %s primary still image: %s\n", isAVIF ? "AVIF" : "HEIF", error.message);
         }
         goto cleanup;
     }
     int numberOfItems = heif_context_get_number_of_items(context);
     size_t remaining = numberOfItems > 0 ? (size_t)numberOfItems : 0;
-    if (!heifItemUsesHEVC(context, heif_image_handle_get_item_id(handle), 0, &remaining)) {
+    if (isAVIF) {
+        if (!heifItemUsesAV1(context, heif_image_handle_get_item_id(handle), 0, &remaining)) {
+            fprintf(stderr, "Unsupported AVIF primary image codec; AV1 is required and HEVC is required for HEIF only\n");
+            goto cleanup;
+        }
+    } else if (!heifItemUsesHEVC(context, heif_image_handle_get_item_id(handle), 0, &remaining)) {
         fprintf(stderr, "Unsupported HEIF codec; HEVC is required\n");
         goto cleanup;
     }
@@ -1559,7 +2462,7 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
     int height = img->autoOrient ? heif_image_handle_get_height(handle) :
                                   heif_image_handle_get_ispe_height(handle);
     if (width <= 0 || height <= 0) {
-        fprintf(stderr, "Invalid HEIF image size\n");
+        fprintf(stderr, "Invalid %s image size\n", isAVIF ? "AVIF" : "HEIF");
         goto cleanup;
     }
     img->width = (size_t)width;
@@ -1640,13 +2543,18 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
         success = true;
         goto cleanup;
     }
-    if (!heif_have_decoder_for_format(heif_compression_HEVC)) {
+    if (isAVIF) {
+        if (!heif_have_decoder_for_format(heif_compression_AV1)) {
+            fprintf(stderr, "AV1 decoder for AVIF is unavailable\n");
+            goto cleanup;
+        }
+    } else if (!heif_have_decoder_for_format(heif_compression_HEVC)) {
         fprintf(stderr, "HEVC decoder for HEIF is unavailable\n");
         goto cleanup;
     }
     options = heif_decoding_options_alloc();
     if (!options) {
-        fprintf(stderr, "Unable to allocate HEIF decoding options\n");
+        fprintf(stderr, "Unable to allocate %s decoding options\n", isAVIF ? "AVIF" : "HEIF");
         goto cleanup;
     }
     options->ignore_transformations = !img->autoOrient;
@@ -1655,7 +2563,7 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
     error = heif_decode_image(handle, &decoded, heif_colorspace_RGB,
                               heif_chroma_interleaved_RGBA, options);
     if (error.code != heif_error_Ok || !decoded) {
-        fprintf(stderr, "Unable to decode HEIF image '%s': %s\n", filename, error.message);
+        fprintf(stderr, "Unable to decode %s image '%s': %s\n", isAVIF ? "AVIF" : "HEIF", filename, error.message);
         goto cleanup;
     }
     size_t stride = 0;
@@ -1667,7 +2575,7 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
         (size_t)decodedWidth != img->sourceWidth || (size_t)decodedHeight != img->sourceHeight ||
         img->sourceWidth > SIZE_MAX / 4 || stride < img->sourceWidth * 4 ||
         img->sourceHeight > SIZE_MAX / stride) {
-        fprintf(stderr, "Invalid decoded HEIF image dimensions\n");
+        fprintf(stderr, "Invalid decoded %s image dimensions\n", isAVIF ? "AVIF" : "HEIF");
         goto cleanup;
     }
     if (img->thumbnailPath) {
@@ -1678,7 +2586,7 @@ static bool readHEIF(FILE *fp, const char *filename, Image *img, bool dimensions
         img->thumbnailWritten = writeHEIFThumbnail(img->thumbnailPath, img, pixels,
                                                     stride,
                                                     heif_image_is_premultiplied_alpha(decoded),
-                                                    &color);
+                                                    false, &color);
         success = img->thumbnailWritten;
         goto cleanup;
     }
