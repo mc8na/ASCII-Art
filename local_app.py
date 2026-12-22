@@ -28,7 +28,10 @@ import webbrowser
 from functools import lru_cache
 
 from ascii_conversion import ConversionRequest
-from ascii_pdf import DEFAULT_FONT, MEASUREMENT_DPI, image_dimensions, load_pdf_backend, parse_margin, parse_page
+from ascii_pdf import (
+    DEFAULT_FONT, MEASUREMENT_DPI, converter_grid_dimensions, grid_fit_size_dimensions,
+    image_dimensions, load_pdf_backend, parse_margin, parse_page,
+)
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -482,6 +485,45 @@ def settings_to_pdf_command(settings, input_path, output_path, text_path, profil
     if settings["verbose"]:
         command.append("--verbose")
     return command
+
+
+def detail_equivalents(settings, input_path, converter):
+    from measure_palette import font_leading
+
+    auto_orient = settings["auto_orient"] and not settings["use_stored_orientation"]
+    color_managed = settings["color_managed"] and not settings["retry_without_color_profile"]
+    width, height = image_dimensions(
+        converter, input_path, auto_orient=auto_orient, color_managed=color_managed,
+    )
+    _, font = load_pdf_backend(settings["font_path"])
+    leading, _ = font_leading(settings["font_path"], settings["leading_em"])
+    advance = font.face.charWidths[ord("M")] / 1000
+    page = tuple(value * 72 for value in effective_page_size(
+        settings, settings["_effective_orientation"],
+    ))
+    margin = settings["margin"] * 72
+
+    def fitted_size(block_size):
+        columns, rows = converter_grid_dimensions(
+            converter, width, height, block_size, advance, leading,
+        )
+        return grid_fit_size_dimensions(columns, rows, font, page, margin, leading)
+
+    if settings["detail_mode"] == "font":
+        target = settings["font_size"]
+        low, high = 1, max(width, height)
+        while low < high:
+            candidate = (low + high) // 2
+            if fitted_size(candidate) >= target:
+                high = candidate
+            else:
+                low = candidate + 1
+        block_size = low
+        font_size = min(target, fitted_size(block_size))
+    else:
+        block_size = settings["block_size"] if settings["detail_mode"] == "block" else 1
+        font_size = fitted_size(block_size)
+    return {"block_size": block_size, "font_size": min(1000, font_size)}
 
 
 class ImageSession:
@@ -1558,6 +1600,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(403, {"error": "Unauthorized request."})
                 return
             self.json_response(200, self.server.session.batch_destination_info())
+            return
+        match = re.fullmatch(
+            r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/detail-equivalents",
+            self.path,
+        )
+        if match:
+            if not self.authorized():
+                self.json_response(403, {"error": "Unauthorized request."})
+                return
+            image_id, variant_id = match.groups()
+            image = self.server.session.get(image_id)
+            variant = next(
+                (item for item in image["variants"] if item["id"] == variant_id), None,
+            ) if image else None
+            if variant is None:
+                self.json_response(404, {"error": "Image or variant not found."})
+                return
+            settings = copy.deepcopy(variant["settings"])
+            settings["_effective_orientation"] = variant["page_orientation"]
+            try:
+                values = detail_equivalents(
+                    settings, self.server.session.directory / f"{image_id}.image",
+                    Path(settings["converter"]),
+                )
+                self.json_response(200, values)
+            except (OSError, ValueError) as exc:
+                self.json_response(400, {"error": str(exc)})
             return
         match = re.fullmatch(
             r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})/preview/status",

@@ -889,6 +889,41 @@ class LocalAppTests(unittest.TestCase):
         thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
 
+    def test_detail_equivalents_endpoint_uses_saved_settings(self):
+        if not self.images.fonts:
+            self.skipTest("No compatible font available")
+        image = self.add(png(240, 160), "detail.png")
+        variant = image["variant"]
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+        path = f"/api/images/{image['id']}/variants/{variant['id']}/detail-equivalents"
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", path, headers=auth)
+        response = connection.getresponse()
+        automatic = json.loads(response.read())
+        connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(automatic["block_size"], 1)
+        self.assertGreater(automatic["font_size"], 0)
+
+        settings = variant["settings"].copy()
+        settings.update(detail_mode="font", block_size=None, font_size=12)
+        self.images.update_variant_settings(image["id"], variant["id"], settings)
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+        connection.request("GET", path, headers=auth)
+        response = connection.getresponse()
+        font = json.loads(response.read())
+        connection.close()
+        self.assertEqual(response.status, 200)
+        self.assertGreaterEqual(font["block_size"], 1)
+        self.assertEqual(font["font_size"], 12)
+
     def test_stale_cleanup_leaves_active_and_unrelated_paths(self):
         active = self.session.path
         unrelated = self.session.root / ("session-" + "0" * 32)

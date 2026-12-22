@@ -22,6 +22,9 @@ const asciiPreviewFirstSelections = new Set();
 let asciiPreviewSequence = 0;
 let saving = false;
 let orientationSaving = false;
+let detailDefaultSequence = 0;
+let detailDefaultPending = false;
+const editedDetailFields = new Set();
 let activeSettingsTab = "appearance";
 const informationalNotifications = [];
 const maxInformationalNotifications = 3;
@@ -296,7 +299,7 @@ function updateSettingsState() {
     dirty ? "Unsaved changes" :
       orientationSaved.has(currentVariant()?.id) ? "Orientation saved for this variant" : "No unsaved changes";
   $("settings-status").textContent = status;
-  $("save-settings").disabled = !currentVariant() || !dirty || saving || orientationSaving;
+  $("save-settings").disabled = !currentVariant() || !dirty || saving || orientationSaving || detailDefaultPending;
   updateAsciiPreviewUnsavedIndicator();
 }
 
@@ -797,6 +800,9 @@ function applyTonalTreatmentToSettings(settings, treatment) {
 }
 
 function loadSettings(settings) {
+  detailDefaultSequence++;
+  detailDefaultPending = false;
+  editedDetailFields.clear();
   populateFonts(settings.font_path);
   for (const [key, id] of Object.entries(settingsFields)) {
     const control = $(id);
@@ -812,6 +818,45 @@ function loadSettings(settings) {
   $("settings-error").hidden = true;
   updateSettingsDisplay();
   updateSettingsState();
+}
+
+async function initializeDetailField(mode) {
+  const sequence = ++detailDefaultSequence;
+  detailDefaultPending = false;
+  const image = currentImage();
+  const variant = currentVariant();
+  if (!image || !variant || !["block", "font"].includes(mode)) return;
+  const saved = savedSettings.get(variant.id) || canonicalSettings(variant.settings);
+  const fieldId = mode === "block" ? "block-size" : "font-size";
+  const field = $(fieldId);
+  const key = mode === "block" ? "block_size" : "font_size";
+  if (editedDetailFields.has(fieldId)) return;
+  if (saved?.detail_mode === mode) {
+    field.value = saved[key] ?? "";
+    updateSettingsState();
+    return;
+  }
+  field.value = "";
+  if (mode === "block" && saved?.detail_mode === "automatic") field.value = "1";
+  const initialValue = field.value;
+  detailDefaultPending = true;
+  updateSettingsState();
+  try {
+    const response = await request(
+      `/api/images/${image.id}/variants/${variant.id}/detail-equivalents`,
+    );
+    const values = await response.json();
+    if (sequence !== detailDefaultSequence || currentVariant()?.id !== variant.id ||
+        $("detail-mode").value !== mode || field.value !== initialValue) return;
+    field.value = values[key];
+  } catch {
+    // Leave the field empty when the saved settings cannot be resolved.
+  } finally {
+    if (sequence === detailDefaultSequence) {
+      detailDefaultPending = false;
+      updateSettingsState();
+    }
+  }
 }
 
 function updateSettingsDisplay() {
@@ -1286,6 +1331,13 @@ $("settings-form").addEventListener("submit", saveSettings);
 $("settings-form").addEventListener("input", (event) => {
   if (event.target.id === "font-file") return;
   if (event.target.name === "orientation") return;
+  if (["block-size", "font-size"].includes(event.target.id)) {
+    editedDetailFields.add(event.target.id);
+  }
+  if (detailDefaultPending && ["block-size", "font-size"].includes(event.target.id)) {
+    detailDefaultSequence++;
+    detailDefaultPending = false;
+  }
   updateSettingsState();
   $("settings-error").hidden = true;
   updateSettingsDisplay();
@@ -1294,6 +1346,7 @@ $("settings-form").addEventListener("change", (event) => {
   if (event.target.id === "font-file") return;
   $("settings-error").hidden = true;
   updateSettingsDisplay();
+  if (event.target.id === "detail-mode") initializeDetailField(event.target.value);
   if (event.target.name === "orientation") saveOrientation();
   else updateSettingsState();
 });
