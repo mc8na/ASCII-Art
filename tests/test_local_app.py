@@ -485,6 +485,35 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(list(preview.directory.glob("*.txt")), [])
         self.assertEqual(list(preview.directory.glob("*.profile")), [])
 
+    def test_dense_preview_has_no_blank_horizontal_bands(self):
+        if not self.images.fonts:
+            self.skipTest("No compatible font available")
+        from PIL import Image
+
+        image = self.add(png(400, 400), "dense.png")
+        preview = local_app.PreviewQueue(self.images)
+        variant_id = image["variant"]["id"]
+        for color_aware in (False, True):
+            with self.subTest(color_aware=color_aware):
+                settings = image["variant"]["settings"].copy()
+                settings["color_aware"] = color_aware
+                self.images.update_variant_settings(image["id"], variant_id, settings)
+                preview.request(image["id"], variant_id)
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    status = preview.status(image["id"], variant_id)
+                    if status["status"] in ("ready", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(status["status"], "ready", status["error"])
+                with Image.open(preview.cache_path(status["key"])) as rendered:
+                    gray = rendered.convert("L")
+                    left, right = gray.width * 2 // 5, gray.width * 3 // 5
+                    top, bottom = gray.height * 2 // 5, gray.height * 3 // 5
+                    blank_rows = [y for y in range(top, bottom)
+                                  if gray.crop((left, y, right, y + 1)).getextrema()[0] == 255]
+                self.assertEqual(blank_rows, [])
+
     def test_frontend_preview_contract_is_explicit_and_variant_cached(self):
         app = (ROOT / "web/app.js").read_text()
         html = (ROOT / "web/index.html").read_text()
@@ -500,18 +529,20 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("/preview/status", app)
         self.assertIn("method: \"POST\"", app)
         self.assertIn("sequence !== asciiPreviewSequence", app)
-        self.assertIn("Preview out of date", app)
+        self.assertNotIn("Preview out of date", app)
+        self.assertIn('generate.disabled = status === "ready" || status === "pending" || status === "running";', app)
         self.assertIn("Applying settings…", app)
+        self.assertNotIn("Settings applied when valid", app)
         self.assertIn("aria-invalid", app)
         self.assertIn("presentSettingsError({ message: error.message, fieldId })", app)
         self.assertNotIn('$("settings-error").focus()', app)
-        self.assertIn("ascii-preview-retry", app)
-        self.assertIn("ascii-preview-retry", html)
-        self.assertIn("Generate Preview", html)
+        self.assertNotIn("ascii-preview-retry", app)
+        self.assertNotIn("ascii-preview-retry", html)
+        self.assertIn('<button id="ascii-preview-generate" class="secondary" type="button">Generate</button>', html)
         self.assertIn("ascii-preview-image", html)
         self.assertIn("<h4>Original</h4>", html)
         self.assertIn("<h4>Preview</h4>", html)
-        self.assertIn("No preview yet", html)
+        self.assertNotIn("ascii-preview-status", html)
         settings_handlers = app[app.index('$("settings-form").addEventListener("submit"'):app.index('$("font-file").addEventListener')]
         self.assertNotIn("requestAsciiPreview", settings_handlers)
         render_path = app[app.index("function render(options = {})"):app.index("async function addFiles")]
@@ -520,7 +551,7 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("await flushPendingSettings()", app)
         self.assertIn("await flushPendingSettings(previousVariantId)", app)
         self.assertIn("PREVIEW_MAX_CELLS", (ROOT / "local_app.py").read_text())
-        self.assertIn("ascii-direct-preview-v2", (ROOT / "local_app.py").read_text())
+        self.assertIn("ascii-direct-preview-v3", (ROOT / "local_app.py").read_text())
         self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", css)
         self.assertIn(".image-preview-grid { grid-template-columns: 1fr; }", css)
 

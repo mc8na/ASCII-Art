@@ -102,17 +102,12 @@ function compactPreviewError(detail) {
 function showAsciiPreviewState(status, message = "") {
   const image = $("ascii-preview-image");
   const empty = $("ascii-preview-empty");
-  const retry = $("ascii-preview-retry");
-  const label = $("ascii-preview-status");
   const generate = $("ascii-preview-generate");
   const hasImage = image.hasAttribute("src");
-  retry.hidden = status !== "failed";
-  generate.hidden = status === "pending" || status === "running";
-  generate.disabled = status === "pending" || status === "running";
+  generate.disabled = status === "ready" || status === "pending" || status === "running";
   if (status === "ready") {
     image.hidden = false;
     empty.hidden = true;
-    label.textContent = "Ready";
   } else if (status === "pending" || status === "running") {
     if (!hasImage) {
       image.hidden = true;
@@ -122,23 +117,18 @@ function showAsciiPreviewState(status, message = "") {
       empty.hidden = true;
       image.hidden = false;
     }
-    label.textContent = message ? `${status === "running" ? "Generating preview" : "Preview pending"} · ${message}` :
-      status === "running" ? "Generating preview" : "Preview pending";
   } else if (status === "stale") {
     image.hidden = !hasImage;
     empty.hidden = hasImage;
     empty.textContent = "Generate a preview for the current settings.";
-    label.textContent = "Preview out of date";
   } else if (status === "failed") {
     image.hidden = !hasImage;
     empty.hidden = false;
     empty.textContent = compactPreviewError(message);
-    label.textContent = hasImage ? "Preview failed · previous preview out of date" : "Preview failed";
   } else {
     image.hidden = true;
     empty.hidden = false;
     empty.textContent = "Generate a preview to see the current settings.";
-    label.textContent = "No preview yet";
   }
 }
 
@@ -180,8 +170,7 @@ async function refreshAsciiPreviewStatus(image, variant, settingsKey, sequence) 
       await loadAsciiPreviewImage(image, variant, data.key, settingsKey, sequence);
     } else if (data.status === "pending" || data.status === "running") {
       asciiPreviewStates.set(variant.id, { ...state, key: data.key, status: data.status, requestStatus: data.status });
-      const stale = state.settingsKey && state.settingsKey !== settingsKey;
-      showAsciiPreviewState(data.status, stale ? "previous preview out of date" : "");
+      showAsciiPreviewState(data.status);
       setTimeout(() => refreshAsciiPreviewStatus(image, variant, settingsKey, sequence), 900);
     } else if (data.status === "failed") {
       asciiPreviewStates.set(variant.id, {
@@ -214,7 +203,7 @@ async function requestAsciiPreview(image, variant) {
   asciiPreviewStates.set(variant.id, {
     ...previous, requestSettingsKey: settingsKey, requestStatus: "pending", status: "pending",
   });
-  showAsciiPreviewState("pending", previous?.settingsKey && previous.settingsKey !== settingsKey ? "previous preview out of date" : "");
+  showAsciiPreviewState("pending");
   try {
     const response = await request(`/api/images/${image.id}/variants/${variant.id}/preview`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
@@ -236,7 +225,7 @@ async function requestAsciiPreview(image, variant) {
         ...previous, requestSettingsKey: settingsKey, requestStatus: data.status,
         key: data.key, status: data.status,
       });
-      showAsciiPreviewState(data.status, previous?.settingsKey && previous.settingsKey !== settingsKey ? "previous preview out of date" : "");
+      showAsciiPreviewState(data.status);
       setTimeout(() => refreshAsciiPreviewStatus(image, variant, settingsKey, sequence), 900);
     }
   } catch (error) {
@@ -268,8 +257,7 @@ function renderAsciiPreview(image, variant) {
     showAsciiPreviewState("failed", state.error);
   } else if (state?.requestSettingsKey === settingsKey &&
       (state.status === "pending" || state.status === "running")) {
-    const stale = state.settingsKey && state.settingsKey !== settingsKey;
-    showAsciiPreviewState(state.status, stale ? "previous preview out of date" : "");
+    showAsciiPreviewState(state.status);
     refreshAsciiPreviewStatus(image, variant, settingsKey, sequence);
   } else if (state?.url) {
     showAsciiPreviewState("stale");
@@ -305,8 +293,7 @@ function updateAsciiPreviewUnsavedIndicator() {
     showAsciiPreviewState("failed", state.error);
   } else if (state?.requestSettingsKey === settingsKey &&
       (state.status === "pending" || state.status === "running")) {
-    const stale = state.settingsKey && state.settingsKey !== settingsKey;
-    showAsciiPreviewState(state.status, stale ? "previous preview out of date" : "");
+    showAsciiPreviewState(state.status);
   } else if (state?.url) {
     showAsciiPreviewState("stale");
   } else if (state?.status === "failed") {
@@ -320,7 +307,7 @@ function updateSettingsState() {
   const variantId = currentVariant()?.id;
   const applying = variantId && (settingsApplyTimers.has(variantId) ||
     settingsApplyPending.has(variantId) || settingsApplyRunning.has(variantId));
-  $("settings-status").textContent = applying ? "Applying settings…" : "Settings applied when valid";
+  $("settings-status").textContent = applying ? "Applying settings…" : "";
   updateAsciiPreviewUnsavedIndicator();
 }
 
@@ -1459,7 +1446,6 @@ async function generateCurrentPreview() {
     requestAsciiPreview(updatedImage, updatedVariant);
   }
 }
-$("ascii-preview-retry").addEventListener("click", generateCurrentPreview);
 $("ascii-preview-generate").addEventListener("click", generateCurrentPreview);
 $("variant-select").addEventListener("change", async (event) => {
   const image = currentImage();

@@ -1535,9 +1535,10 @@ class ConversionQueue:
                              output=terminal_output, warnings=terminal_warnings)
 
 
-PREVIEW_RENDER_VERSION = "ascii-direct-preview-v2"
+PREVIEW_RENDER_VERSION = "ascii-direct-preview-v3"
 PREVIEW_MAX_EDGE = 480
 PREVIEW_MAX_CELLS = 180_000
+PREVIEW_OVERSAMPLE = 8
 
 
 class PreviewQueue:
@@ -1812,7 +1813,9 @@ class PreviewQueue:
             png_height = max(1, round(page_points[1] * scale))
             if max(png_width, png_height) > PREVIEW_MAX_EDGE:
                 raise ValueError("Rendered preview exceeded the PNG size limit.")
-            image = Image.new("RGB", (png_width, png_height), "white")
+            scale *= PREVIEW_OVERSAMPLE
+            image = Image.new("RGB", (png_width * PREVIEW_OVERSAMPLE,
+                                      png_height * PREVIEW_OVERSAMPLE), "white")
             draw = ImageDraw.Draw(image)
             font_size_pixels = max(1, round(render_size * scale))
             preview_font = ImageFont.truetype(settings["font_path"], font_size_pixels)
@@ -1847,6 +1850,7 @@ class PreviewQueue:
                         row[start:end], font=preview_font, fill=color, anchor="ls",
                     )
                     start = end
+            image = image.resize((png_width, png_height), Image.Resampling.LANCZOS)
             image.save(thumbnail_path, format="PNG")
             if not self._png_is_valid(thumbnail_path):
                 raise ValueError("Preview renderer did not produce a valid bounded PNG.")

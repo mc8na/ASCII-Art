@@ -62,7 +62,6 @@
           <section class="image-preview-section" aria-label="Source and ASCII page preview">
             <div class="image-preview-heading">
               <h3>Image setup preview</h3>
-              <span id="ascii-preview-status" class="ascii-preview-status" role="status" aria-live="polite">No preview yet</span>
             </div>
             <div class="image-preview-grid">
               <div class="original-preview">
@@ -70,12 +69,13 @@
                 <div class="preview"><img id="preview" alt=""><span id="preview-fallback" hidden>Preview unavailable</span></div>
               </div>
               <div class="ascii-preview-section">
-                <h4>Preview</h4>
+                <div class="ascii-preview-heading">
+                  <h4>Preview</h4>
+                  <button id="ascii-preview-generate" class="secondary" type="button">Generate</button>
+                </div>
                 <div id="ascii-preview" class="ascii-preview-state">
                   <img id="ascii-preview-image" alt="ASCII preview" hidden>
                   <span id="ascii-preview-empty">Generate a preview to see the current settings.</span>
-                  <button id="ascii-preview-generate" class="secondary" type="button">Generate Preview</button>
-                  <button id="ascii-preview-retry" class="secondary" type="button" hidden>Retry</button>
                 </div>
               </div>
             </div>
