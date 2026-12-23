@@ -542,6 +542,9 @@ class LocalAppTests(unittest.TestCase):
         self.assertIn("ascii-preview-image", html)
         self.assertIn("<h4>Original</h4>", html)
         self.assertIn("<h4>Preview</h4>", html)
+        self.assertEqual(html.count('class="preview-heading"'), 2)
+        self.assertIn(".preview-heading {", css)
+        self.assertIn("min-height: 2.75rem", css)
         self.assertNotIn("ascii-preview-status", html)
         settings_handlers = app[app.index('$("settings-form").addEventListener("submit"'):app.index('$("font-file").addEventListener')]
         self.assertNotIn("requestAsciiPreview", settings_handlers)
