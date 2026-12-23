@@ -175,7 +175,7 @@ def palette_profile_matches(profile, font_size, dpi, advance, leading, metrics_s
     )
 
 
-def palette_cache_path(font_path, font_size, dpi, leading, metrics_source):
+def palette_cache_path(font_path, font_size, dpi, leading, metrics_source, cache_home=None):
     font_digest = hashlib.sha256()
     with font_path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -185,7 +185,7 @@ def palette_cache_path(font_path, font_size, dpi, leading, metrics_source):
         f"{leading:.17g}", metrics_source, current_renderer_id(),
     ))
     cache_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache_home = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     return cache_home / "ascii-art" / "palettes" / f"{cache_digest}.profile"
 
 

@@ -27,10 +27,12 @@ from urllib.parse import parse_qs, unquote
 import webbrowser
 from functools import lru_cache
 
-from ascii_conversion import ConversionRequest
+from ascii_conversion import ConversionRequest, read_conversion_result
 from ascii_pdf import (
     DEFAULT_FONT, MEASUREMENT_DPI, converter_grid_dimensions, grid_fit_size_dimensions,
-    image_dimensions, load_pdf_backend, parse_margin, parse_page,
+    image_dimensions, load_pdf_backend, palette_cache_path, palette_profile_matches,
+    parse_margin, parse_page, restore_cached_palette, store_cached_palette,
+    validate_palette_font,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -772,7 +774,9 @@ class ImageSession:
             if image is None:
                 raise KeyError("Image not found.")
             validate_settings(settings, self.fonts)
-            variant = self._variant(image, variant_id)
+            variant = next((item for item in image["variants"] if item["id"] == variant_id), None)
+            if variant is None:
+                raise KeyError("Variant not found.")
             variant["settings"] = copy.deepcopy(settings)
             variant["auto_orient"] = settings["auto_orient"]
             variant["orientation_mode"] = settings["orientation_mode"]
@@ -1407,8 +1411,9 @@ class ConversionQueue:
                              output=terminal_output, warnings=terminal_warnings)
 
 
-PREVIEW_RENDER_VERSION = "ascii-page-preview-v1"
+PREVIEW_RENDER_VERSION = "ascii-direct-preview-v2"
 PREVIEW_MAX_EDGE = 480
+PREVIEW_MAX_CELLS = 180_000
 
 
 class PreviewQueue:
@@ -1487,7 +1492,9 @@ class PreviewQueue:
             request_id = secrets.token_hex(16)
             self.pending[key] = {"request_id": request_id, "status": "pending",
                                  "error": "", "metadata_error": None,
-                                 "image_id": image_id, "variant_id": variant_id}
+                                 "image_id": image_id, "variant_id": variant_id,
+                                 "settings": copy.deepcopy(variant["settings"]),
+                                 "effective_orientation": variant["page_orientation"]}
             if self.worker is None or not self.worker.is_alive():
                 self.worker = threading.Thread(target=self._run, daemon=True)
                 self.worker.start()
@@ -1511,8 +1518,10 @@ class PreviewQueue:
                     if pending["status"] == "pending":
                         next_key = key
                         break
-            if next_key is None:
-                return
+                if next_key is None:
+                    if self.worker is threading.current_thread():
+                        self.worker = None
+                    return
             self._convert(next_key)
 
     def _convert(self, key):
@@ -1523,27 +1532,55 @@ class PreviewQueue:
             pending["status"] = "running"
             image_id = pending["image_id"]
             variant_id = pending["variant_id"]
-        image = self.session.get(image_id)
-        variant = next((item for item in image["variants"] if item["id"] == variant_id), None) if image else None
-        if variant is None:
-            self._set_result(key, "failed", "Image or variant no longer exists.")
-            return
+            settings = copy.deepcopy(pending["settings"])
+            settings["_effective_orientation"] = pending["effective_orientation"]
         work = Path(tempfile.mkdtemp(prefix="ascii-preview-", dir=self.session.directory))
-        pdf_path = work / "result.pdf"
-        text_path = work / "result.txt"
-        profile_path = work / "result.profile"
+        text_path = work / "preview.txt"
+        color_path = work / "preview-colors.ppm"
+        profile_path = work / "preview.profile"
+        report_path = work / "preview-report.txt"
         thumbnail_path = None
-        process = None
         success_status = "failed"
         result_error = ""
+        metadata_error = None
+        process_env = os.environ.copy()
+        process_env["TMPDIR"] = str(work)
+        process_env["XDG_CACHE_HOME"] = str(self.session.directory / "palette-cache")
+
+        def run_process(command, purpose):
+            try:
+                process = subprocess.Popen(
+                    command, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", env=process_env,
+                )
+            except OSError as exc:
+                raise ValueError(f"Unable to run preview converter: {exc}") from exc
+            with self.lock:
+                self.process = process
+            try:
+                stdout, stderr = process.communicate()
+            finally:
+                with self.lock:
+                    if self.process is process:
+                        self.process = None
+            if process.returncode:
+                detail = stderr.strip() or stdout.strip() or f"Process exited with status {process.returncode}."
+                error = ValueError(f"Unable to {purpose}: {detail[-8000:]}")
+                error.metadata_error = metadata_error_kind(detail)
+                raise error
+
         try:
+            try:
+                from PIL import Image, ImageDraw, ImageFont
+            except ImportError as exc:
+                raise ValueError("Pillow is required to render the preview.") from exc
+            from measure_palette import font_leading
+
             descriptor, thumbnail_name = tempfile.mkstemp(
                 prefix=f".{key}-", suffix=".png", dir=self.directory,
             )
             os.close(descriptor)
             thumbnail_path = Path(thumbnail_name)
-            settings = copy.deepcopy(variant["settings"])
-            settings["_effective_orientation"] = variant["page_orientation"]
             input_path, normalized = self.session.normalized_source(
                 image_id,
                 settings["auto_orient"] and not settings["use_stored_orientation"],
@@ -1554,46 +1591,139 @@ class PreviewQueue:
                 settings["use_stored_orientation"] = True
                 settings["color_managed"] = False
                 settings["retry_without_color_profile"] = False
-            command = settings_to_pdf_command(
-                settings,
-                input_path,
-                pdf_path,
-                text_path,
-                profile_path,
-                Path(settings["converter"]),
+            converter = Path(settings["converter"])
+            auto_orient = settings["auto_orient"] and not settings["use_stored_orientation"]
+            color_managed = settings["color_managed"] and not settings["retry_without_color_profile"]
+            source_width, source_height = image_dimensions(
+                converter, input_path, auto_orient=auto_orient, color_managed=color_managed,
             )
-            process_env = os.environ.copy()
-            process_env["TMPDIR"] = str(work)
-            process_env["XDG_CACHE_HOME"] = str(self.session.directory / "palette-cache")
-            process = subprocess.Popen(
-                command, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
-                env=process_env,
+            _, font = load_pdf_backend(settings["font_path"])
+            leading, metrics_source = font_leading(settings["font_path"], settings["leading_em"])
+            advance = font.face.charWidths[ord("M")] / 1000
+            page = effective_page_size(settings, settings["_effective_orientation"])
+            page_points = tuple(value * 72 for value in page)
+            margin_points = settings["margin"] * 72
+
+            if settings["detail_mode"] == "font":
+                target_size = settings["font_size"]
+                low, high = 1, max(source_width, source_height)
+                while low < high:
+                    candidate = (low + high) // 2
+                    columns, rows = converter_grid_dimensions(
+                        converter, source_width, source_height, candidate, advance, leading,
+                    )
+                    fit = grid_fit_size_dimensions(
+                        columns, rows, font, page_points, margin_points, leading,
+                    )
+                    if fit >= target_size:
+                        high = candidate
+                    else:
+                        low = candidate + 1
+                block_size = low
+            else:
+                block_size = settings["block_size"] if settings["detail_mode"] == "block" else 1
+
+            columns, rows = converter_grid_dimensions(
+                converter, source_width, source_height, block_size, advance, leading,
             )
-            with self.lock:
-                self.process = process
-            stdout, stderr = process.communicate()
-            if process.returncode:
-                detail = stderr.strip() or stdout.strip() or f"Converter exited with status {process.returncode}."
-                error = ValueError(detail[-8000:])
-                error.metadata_error = metadata_error_kind(detail)
-                raise error
-            if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-                raise ValueError("Converter finished without producing a PDF.")
-            try:
-                import pymupdf
-            except ImportError as exc:
-                raise ValueError("PyMuPDF is required to render the preview.") from exc
-            with pymupdf.open(str(pdf_path)) as document:
-                if document.page_count < 1:
-                    raise ValueError("Temporary PDF has no pages.")
-                page = document.load_page(0)
-                rect = page.rect
-                scale = min(1.0, PREVIEW_MAX_EDGE / max(rect.width, rect.height))
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                if pix.width > PREVIEW_MAX_EDGE or pix.height > PREVIEW_MAX_EDGE:
-                    raise ValueError("Rendered preview exceeded the PNG size limit.")
-                pix.save(str(thumbnail_path))
+            while columns * rows > PREVIEW_MAX_CELLS:
+                block_size *= 2
+                columns, rows = converter_grid_dimensions(
+                    converter, source_width, source_height, block_size, advance, leading,
+                )
+            fitted_size = grid_fit_size_dimensions(
+                columns, rows, font, page_points, margin_points, leading,
+            )
+            if settings["detail_mode"] == "font":
+                if fitted_size + 1e-8 < settings["font_size"]:
+                    raise ValueError("page is too small to fit the preview at the target font size")
+                render_size = min(settings["font_size"], fitted_size)
+            else:
+                render_size = fitted_size
+            if not 0 < render_size <= 1000:
+                raise ValueError("image grid cannot fit inside the selected page and margins")
+
+            profile_cache = palette_cache_path(
+                Path(settings["font_path"]), render_size, settings["dpi"], leading,
+                metrics_source, cache_home=self.session.directory / "palette-cache",
+            )
+            profile = restore_cached_palette(
+                profile_cache, profile_path, font, Path(settings["font_path"]),
+                render_size, settings["dpi"], advance, leading, metrics_source,
+            )
+            if profile is None:
+                measure_command = [
+                    sys.executable, str(ROOT / "measure_palette.py"),
+                    "--font", settings["font_path"], "--font-size", f"{render_size:.17g}",
+                    "--dpi", str(settings["dpi"]), "--profile", str(profile_path),
+                    "--report", str(report_path),
+                ]
+                if settings["leading_em"] is not None:
+                    measure_command.extend(("--leading-em", f"{settings['leading_em']:.17g}"))
+                run_process(measure_command, "measure the preview palette")
+                profile = validate_palette_font(font, Path(settings["font_path"]), profile_path)
+                if not palette_profile_matches(
+                    profile, render_size, settings["dpi"], advance, leading, metrics_source,
+                ):
+                    raise ValueError("preview palette metrics differ from the selected font")
+                if settings["palette_cache"]:
+                    store_cached_palette(profile_path, profile_cache)
+
+            conversion = ConversionRequest(
+                converter=converter, input_path=input_path, text_output=text_path,
+                contrast=settings["contrast"], block_size=block_size,
+                charset=None if settings["charset"] == "custom" else settings["charset"],
+                characters=settings["characters"] if settings["charset"] == "custom" else None,
+                palette=profile_path, tone_map=settings["tone_map"], invert=settings["invert"],
+                color_output=color_path if settings["color_aware"] else None,
+                auto_orient=auto_orient, color_managed=color_managed,
+            )
+            run_process(conversion.command(), "convert the preview grid")
+            converted = read_conversion_result(conversion)
+            if len(converted.rows[0]) != columns or len(converted.rows) != rows:
+                raise ValueError("Preview converter returned unexpected grid dimensions.")
+
+            scale = min(1.0, PREVIEW_MAX_EDGE / max(page_points))
+            png_width = max(1, round(page_points[0] * scale))
+            png_height = max(1, round(page_points[1] * scale))
+            if max(png_width, png_height) > PREVIEW_MAX_EDGE:
+                raise ValueError("Rendered preview exceeded the PNG size limit.")
+            image = Image.new("RGB", (png_width, png_height), "white")
+            draw = ImageDraw.Draw(image)
+            font_size_pixels = max(1, round(render_size * scale))
+            preview_font = ImageFont.truetype(settings["font_path"], font_size_pixels)
+            x_min, y_min, x_max, y_max = (value / 1000 for value in font.face.bbox)
+            left = max(0, -x_min)
+            width_units = columns * advance + left + max(0, x_max - advance)
+            height_units = (rows - 1) * leading + y_max - y_min
+            x_origin = (page_points[0] - width_units * render_size) / 2 + left * render_size
+            baseline = (page_points[1] + height_units * render_size) / 2 - y_max * render_size
+            for row_index, row in enumerate(converted.rows):
+                x = x_origin * scale
+                y = (page_points[1] - baseline + row_index * leading * render_size) * scale
+                if converted.colors is None:
+                    draw.text((x, y), row, font=preview_font, fill=(0, 0, 0), anchor="ls")
+                    continue
+                start = 0
+                while start < len(row):
+                    offset = (row_index * len(row) + start) * 6
+                    color_data = converted.colors[offset:offset + 6]
+                    end = start + 1
+                    while end < len(row):
+                        next_offset = (row_index * len(row) + end) * 6
+                        if converted.colors[next_offset:next_offset + 6] != color_data:
+                            break
+                        end += 1
+                    color = tuple(
+                        round(int.from_bytes(color_data[index:index + 2], "big") * 255 / 65535)
+                        for index in (0, 2, 4)
+                    )
+                    draw.text(
+                        (x + start * advance * render_size * scale, y),
+                        row[start:end], font=preview_font, fill=color, anchor="ls",
+                    )
+                    start = end
+            image.save(thumbnail_path, format="PNG")
             if not self._png_is_valid(thumbnail_path):
                 raise ValueError("Preview renderer did not produce a valid bounded PNG.")
             success_status = "ready"
@@ -1613,9 +1743,6 @@ class PreviewQueue:
                         success_status = "failed"
                         result_error = f"Unable to publish preview: {exc}"
                 thumbnail_path.unlink(missing_ok=True)
-            with self.lock:
-                if self.process is process:
-                    self.process = None
             self._set_result(key, success_status, result_error,
                              metadata_error if success_status == "failed" else None)
 

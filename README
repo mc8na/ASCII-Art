@@ -99,7 +99,7 @@ The app applies supported embedded ICC profiles and PNG color metadata by defaul
 it does not claim to correct untagged images.
 
 If a conversion identifies unsupported or malformed color metadata, the affected variant
-shows "Retry without color profile." This saved, reversible recovery disables color
+shows "Retry without color profile." This applied, reversible recovery disables color
 metadata application for preview and PDF jobs; it does not ignore unrelated conversion
 failures and may change color and brightness. Successful jobs are not rerun or overwritten.
 If EXIF orientation metadata is malformed, upload reports the orientation failure and
@@ -111,10 +111,10 @@ text-grid, profile, preview, and temporary PDF artifacts with the session. The C
 `--no-palette-cache` and cache location behavior are unchanged.
 
 Settings are organized into Appearance, Detail & Characters, Page & Font, and
-Advanced tabs; switching tabs preserves unsaved edits. Save settings becomes
-available when the current variant differs from its saved settings; unsaved edits
-are protected when switching images or variants, closing the session, or leaving
-the page. Informational confirmations dismiss after
+Advanced tabs. Valid changes apply to the selected variant automatically; text and
+numeric fields are validated before debounced updates, and invalid or incomplete
+values remain local and visibly marked. Switching tabs, images, or variants does
+not discard applied settings. Informational confirmations dismiss after
 five seconds unless hovered or focused. Multi-image uploads report one batch
 summary, with upload failures and thumbnail warnings available in expandable
 details. Compatible
@@ -122,13 +122,17 @@ local monospaced TrueType fonts are listed, and another
 .ttf can be selected and validated (maximum 10 MiB). Uploaded fonts stay in
 the private session. If no compatible font is found, select one explicitly.
 The layout illustration is proportional and is not a preview of the artwork.
-After settings or orientation saves successfully, the app generates a private,
-bounded PNG preview of the generated first page, including page size and margins.
-The first selected variant requests an initial preview, and Original and Preview
+Generate Preview explicitly requests a private, bounded PNG preview using the
+selected source, orientation, page, margins, font, and applied appearance/detail
+settings. Settings edits and switching images, variants, or tabs never start a
+preview conversion. The previous image stays visible while a replacement runs;
+the UI reports pending, ready, failed, and out-of-date states, and failed previews
+can be retried. Preview conversion produces a bounded ASCII grid and renders it
+directly to PNG; it does not create a PDF. Preview PNGs are cached by source hash,
+effective orientation, settings, and renderer version. Returning to the exact
+settings of a cached preview restores it without conversion. Original and Preview
 appear side by side when space allows, stacking on narrow screens. Preview work
-is separate from PDF generation and cached by source and saved settings; unsaved
-edits and later variant selection do not start conversion. Failed previews can
-be retried without affecting saved settings or PDF generation.
+does not affect final PDF jobs.
 Variants can be added, duplicated, renamed, and removed. Batch and
 per-variant destinations are available for browser downloads or a local folder
 selected with the system folder chooser. The selected batch folder and each

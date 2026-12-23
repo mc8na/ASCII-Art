@@ -71,6 +71,7 @@ legend { font-weight: 700; padding: 0 .3rem; }
 .page-outline { fill: white; stroke: #52716f; stroke-width: 2; }
 .page-content { fill: #e7f2ef; stroke: #7ca8a1; stroke-width: 1; stroke-dasharray: 4 3; }
 .form-error { color: #753128; background: #fff0ec; padding: .75rem; border-radius: 6px; }
+#settings-form input[aria-invalid="true"], #settings-form select[aria-invalid="true"] { outline: 2px solid #a33b2f; outline-offset: 2px; }
 [hidden] { display: none !important; }
 .notice { background: #f2f6f7; color: #52656e; padding: .8rem; border-radius: 7px; font-size: .9rem; }
 .message { border-left: 4px solid #b95443; background: #fff0ec; color: #753128; padding: .8rem 1rem; margin-top: .8rem; overflow-wrap: anywhere; }

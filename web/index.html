@@ -72,8 +72,9 @@
               <div class="ascii-preview-section">
                 <h4>Preview</h4>
                 <div id="ascii-preview" class="ascii-preview-state">
-                  <img id="ascii-preview-image" alt="Saved ASCII page preview" hidden>
-                  <span id="ascii-preview-empty">Save settings to generate a page preview.</span>
+                  <img id="ascii-preview-image" alt="ASCII preview" hidden>
+                  <span id="ascii-preview-empty">Generate a preview to see the current settings.</span>
+                  <button id="ascii-preview-generate" class="secondary" type="button">Generate Preview</button>
                   <button id="ascii-preview-retry" class="secondary" type="button" hidden>Retry</button>
                 </div>
               </div>
@@ -83,7 +84,7 @@
           <h3 id="selected-name"></h3>
           <p id="dimensions" class="muted"></p>
           <form id="settings-form" novalidate>
-            <p class="muted">Changes save to this image’s currently selected variant only. Orientation saves automatically.</p>
+            <p class="muted">Valid changes apply to this image’s currently selected variant.</p>
             <div class="settings-tabs" role="tablist" aria-label="Image setup settings">
               <button id="tab-appearance" class="settings-tab" type="button" role="tab" aria-controls="panel-appearance" aria-selected="true" tabindex="0">Appearance</button>
               <button id="tab-detail" class="settings-tab" type="button" role="tab" aria-controls="panel-detail" aria-selected="false" tabindex="-1">Detail &amp; Characters</button>
@@ -193,7 +194,6 @@
             </div>
             <p id="settings-error" class="form-error" role="alert" tabindex="-1" hidden></p>
             <p id="settings-status" role="status" aria-live="polite"></p>
-            <button type="submit" id="save-settings" disabled>Save settings</button>
           </form>
         </div>
       </section>

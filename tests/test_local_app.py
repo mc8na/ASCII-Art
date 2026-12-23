@@ -361,11 +361,7 @@ class LocalAppTests(unittest.TestCase):
     def test_preview_cache_keys_distinguish_settings_and_reuse_identical_variants(self):
         image = self.add(png(3, 2), "preview.png")
         variant = image["variant"]
-        original_image, original_variant, original_key = self.images.preview_queue.key_for(
-            image["id"], variant["id"]
-        ) if hasattr(self.images, "preview_queue") else (None, None, None)
-        # The preview queue belongs to AppServer; this assertion also verifies
-        # that identical variant settings produce one cache key.
+        original_settings = copy.deepcopy(variant["settings"])
         preview = local_app.PreviewQueue(self.images)
         _image, _variant, original_key = preview.key_for(image["id"], variant["id"])
         changed = variant["settings"].copy()
@@ -375,11 +371,21 @@ class LocalAppTests(unittest.TestCase):
         _image, _variant, changed_key = preview.key_for(image["id"], updated_variant["id"])
         self.assertNotEqual(original_key, changed_key)
 
+        color_settings = changed.copy()
+        color_settings["color_aware"] = True
+        color_updated = self.images.update_variant_settings(image["id"], variant["id"], color_settings)
+        _image, _variant, color_key = preview.key_for(image["id"], color_updated["variant"]["id"])
+        self.assertNotEqual(changed_key, color_key)
+
+        restored = self.images.update_variant_settings(image["id"], variant["id"], original_settings)
+        _image, _variant, restored_key = preview.key_for(image["id"], restored["variant"]["id"])
+        self.assertEqual(original_key, restored_key)
+
         duplicate = self.images.add_variant(image["id"], "Identical")
         duplicated_variant = duplicate["selected_variant"]
         duplicated = next(item for item in duplicate["variants"] if item["id"] == duplicated_variant)
         _image, _variant, duplicate_key = preview.key_for(image["id"], duplicated_variant)
-        self.assertEqual(changed_key, duplicate_key)
+        self.assertEqual(original_key, duplicate_key)
 
     def test_preview_http_status_authorization_and_invalid_ids(self):
         image = self.add(png(3, 2), "preview.png")
@@ -412,7 +418,26 @@ class LocalAppTests(unittest.TestCase):
         status, _ = request("POST", f"/api/images/{image['id']}/variants/{'0' * 32}/preview", b"{}", auth)
         self.assertEqual(status, 404)
 
-    def test_preview_failure_is_bounded_and_does_not_change_saved_settings(self):
+    def test_preview_requests_share_one_inflight_job(self):
+        image = self.add(png(3, 2), "preview.png")
+        preview = local_app.PreviewQueue(self.images)
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold_worker():
+            started.set()
+            release.wait(5)
+
+        with mock.patch.object(preview, "_run", side_effect=hold_worker) as worker:
+            first = preview.request(image["id"], image["variant"]["id"])
+            self.assertTrue(started.wait(5))
+            second = preview.request(image["id"], image["variant"]["id"])
+            self.assertEqual(first["request_id"], second["request_id"])
+            self.assertEqual(worker.call_count, 1)
+            release.set()
+            preview.worker.join(5)
+
+    def test_preview_failure_is_bounded_and_does_not_change_applied_settings(self):
         image = self.add(png(3, 2), "preview.png")
         preview = local_app.PreviewQueue(self.images)
         variant_id = image["variant"]["id"]
@@ -456,26 +481,46 @@ class LocalAppTests(unittest.TestCase):
         self.assertTrue(path.is_relative_to(self.session.path))
         leftovers = [path.name for path in self.session.path.iterdir() if path.name.startswith("ascii-preview-")]
         self.assertEqual(leftovers, [])
+        self.assertEqual(list(self.session.path.rglob("*.pdf")), [])
+        self.assertEqual(list(preview.directory.glob("*.txt")), [])
+        self.assertEqual(list(preview.directory.glob("*.profile")), [])
 
-    def test_frontend_preview_contract_is_save_only_and_variant_cached(self):
+    def test_frontend_preview_contract_is_explicit_and_variant_cached(self):
         app = (ROOT / "web/app.js").read_text()
         html = (ROOT / "web/index.html").read_text()
         css = (ROOT / "web/style.css").read_text()
-        self.assertIn("ensureFirstAsciiPreview(image, variant)", app)
-        self.assertIn("asciiPreviewFirstSelections.has(image.id)", app)
+        self.assertNotIn("ensureFirstAsciiPreview", app)
+        self.assertNotIn("savedSettings", app)
+        self.assertNotIn("hasUnsavedChanges", app)
+        self.assertNotIn("save-settings", app)
+        self.assertNotIn('window.addEventListener("beforeunload"', app)
         self.assertIn("renderAsciiPreview(image, variant)", app)
-        self.assertIn("requestAsciiPreview(image, savedVariant)", app)
+        self.assertIn('addEventListener("click", generateCurrentPreview)', app)
+        self.assertIn("requestAsciiPreview(updatedImage, updatedVariant)", app)
         self.assertIn("/preview/status", app)
         self.assertIn("method: \"POST\"", app)
         self.assertIn("sequence !== asciiPreviewSequence", app)
-        self.assertIn("Unsaved changes are not reflected", app)
+        self.assertIn("Preview out of date", app)
+        self.assertIn("Applying settings…", app)
+        self.assertIn("aria-invalid", app)
+        self.assertIn("presentSettingsError({ message: error.message, fieldId })", app)
+        self.assertNotIn('$("settings-error").focus()', app)
         self.assertIn("ascii-preview-retry", app)
         self.assertIn("ascii-preview-retry", html)
+        self.assertIn("Generate Preview", html)
         self.assertIn("ascii-preview-image", html)
         self.assertIn("<h4>Original</h4>", html)
         self.assertIn("<h4>Preview</h4>", html)
-        self.assertIn("Completed PDF preview", html)
         self.assertIn("No preview yet", html)
+        settings_handlers = app[app.index('$("settings-form").addEventListener("submit"'):app.index('$("font-file").addEventListener')]
+        self.assertNotIn("requestAsciiPreview", settings_handlers)
+        render_path = app[app.index("function render(options = {})"):app.index("async function addFiles")]
+        self.assertNotIn("requestAsciiPreview", render_path)
+        self.assertNotIn("refreshAsciiPreviewStatus", render_path)
+        self.assertIn("await flushPendingSettings()", app)
+        self.assertIn("await flushPendingSettings(previousVariantId)", app)
+        self.assertIn("PREVIEW_MAX_CELLS", (ROOT / "local_app.py").read_text())
+        self.assertIn("ascii-direct-preview-v2", (ROOT / "local_app.py").read_text())
         self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", css)
         self.assertIn(".image-preview-grid { grid-template-columns: 1fr; }", css)
 
@@ -769,6 +814,21 @@ class LocalAppTests(unittest.TestCase):
                         "page_size": "custom", "page_width": 24, "page_height": 36,
                         "leading_em": 1.2}
         self.images.update_settings(image["id"], valid_custom)
+
+    def test_updating_inactive_variant_settings_preserves_selection(self):
+        image = self.add(png(3, 2), "variants.png")
+        original_id = image["variant"]["id"]
+        duplicated = self.images.add_variant(image["id"], "Second")
+        selected_id = duplicated["selected_variant"]
+        original = next(item for item in duplicated["variants"] if item["id"] == original_id)
+        settings = original["settings"].copy()
+        settings["invert"] = True
+
+        updated = self.images.update_variant_settings(image["id"], original_id, settings)
+
+        self.assertEqual(updated["selected_variant"], selected_id)
+        self.assertEqual(updated["variant"]["id"], selected_id)
+        self.assertTrue(next(item for item in updated["variants"] if item["id"] == original_id)["settings"]["invert"])
 
     def test_font_upload_is_validated_and_scoped_to_session(self):
         if not self.images.fonts:
@@ -1080,7 +1140,8 @@ class LocalAppTests(unittest.TestCase):
         reversed_settings = copy.deepcopy(settings)
         reversed_settings["retry_without_color_profile"] = False
         reversed_image = self.images.update_variant_settings(image["id"], variant["id"], reversed_settings)
-        self.assertFalse(reversed_image["variant"]["settings"]["retry_without_color_profile"])
+        reversed_variant = next(item for item in reversed_image["variants"] if item["id"] == variant["id"])
+        self.assertFalse(reversed_variant["settings"]["retry_without_color_profile"])
 
     def test_preview_error_messages_are_compact_and_actionable(self):
         cases = (
