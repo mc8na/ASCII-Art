@@ -39,6 +39,8 @@ MAX_UPLOAD = 50 * 1024 * 1024
 MAX_PIXELS = 50_000_000
 SOURCE_THUMBNAIL_MAX_EDGE = 512
 SOURCE_THUMBNAIL_MAX_BYTES = 4 * 1024 * 1024
+DECODED_SOURCE_CACHE_VERSION = "native-normalized-ppm-v1"
+HEIF_PRIMARY_SELECTION_VERSION = "heif-primary-still-v1"
 SESSION_NAME = re.compile(r"session-[0-9a-f]{32}\Z")
 IMAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_FONT = 10 * 1024 * 1024
@@ -533,6 +535,9 @@ class ImageSession:
         self.source_thumbnail_directory = self.directory / "source-thumbnails"
         self.source_thumbnail_directory.mkdir(mode=0o700, exist_ok=True)
         self.source_thumbnail_lock = threading.Lock()
+        self.decoded_source_directory = self.directory / "decoded-sources"
+        self.decoded_source_directory.mkdir(mode=0o700, exist_ok=True)
+        self.decoded_source_lock = threading.Lock()
         self.images = {}
         self.lock = threading.Lock()
         self.fonts = list(local_fonts())
@@ -571,12 +576,20 @@ class ImageSession:
                     raise
                 orientation_metadata_error = True
                 oriented = stored
+            validation_input = path
+            normalized_validation, was_normalized = self.normalized_source(
+                image_id,
+                not orientation_metadata_error,
+                False,
+            )
+            if was_normalized:
+                validation_input = normalized_validation
             env = os.environ.copy()
             env["TMPDIR"] = str(self.directory)
             env["XDG_CACHE_HOME"] = str(self.directory / "palette-cache")
-            validation_command = [str(self.converter), str(path), str(validation), "0",
+            validation_command = [str(self.converter), str(validation_input), str(validation), "0",
                                   "--block-size", str(max(stored))]
-            if not orientation_metadata_error:
+            if not was_normalized and not orientation_metadata_error:
                 validation_command.append("--auto-orient")
             try:
                 result = subprocess.run(
@@ -620,6 +633,7 @@ class ImageSession:
             return image
         except BaseException:
             path.unlink(missing_ok=True)
+            self.invalidate_decoded_sources(image_id)
             raise
         finally:
             validation.unlink(missing_ok=True)
@@ -951,6 +965,89 @@ class ImageSession:
             offset = end
         return False
 
+    @staticmethod
+    def _source_digest(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _valid_decoded_ppm(path, expected_dimensions=None):
+        try:
+            if path.stat().st_size > 300 * 1024 * 1024:
+                return False
+            with path.open("rb") as source:
+                if source.readline().strip() != b"P6":
+                    return False
+                dimensions = source.readline().split()
+                if len(dimensions) != 2:
+                    return False
+                width, height = int(dimensions[0]), int(dimensions[1])
+                if not (0 < width and 0 < height):
+                    return False
+                if width * height > MAX_PIXELS:
+                    return False
+                if expected_dimensions is not None and (width, height) != expected_dimensions:
+                    return False
+                if source.readline().strip() != b"65535":
+                    return False
+                raster_offset = source.tell()
+                return path.stat().st_size == raster_offset + width * height * 6
+        except (OSError, ValueError):
+            return False
+
+    def normalized_source(self, image_id, auto_orient, color_managed):
+        source_path = self.directory / f"{image_id}.image"
+        if not source_path.is_file() or media_type(source_path) == "image/x-portable-pixmap":
+            return source_path, False
+        digest = self._source_digest(source_path)
+        mode = f"{'oriented' if auto_orient else 'stored'}-{'managed' if color_managed else 'plain'}"
+        cache_name = f"{image_id}-{digest}-{mode}-{DECODED_SOURCE_CACHE_VERSION}-{HEIF_PRIMARY_SELECTION_VERSION}.ppm"
+        cache_path = self.decoded_source_directory / cache_name
+        expected = (None if auto_orient is False else None)
+        with self.decoded_source_lock:
+            if cache_path.is_file() and self._valid_decoded_ppm(cache_path, expected):
+                return cache_path, True
+            cache_path.unlink(missing_ok=True)
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{image_id}-", suffix=".ppm", dir=self.decoded_source_directory,
+            )
+            os.close(descriptor)
+            temporary_path = Path(temporary_name)
+            try:
+                command = [str(self.converter), "--normalize", str(source_path), str(temporary_path)]
+                if auto_orient:
+                    command.append("--auto-orient")
+                if color_managed:
+                    command.append("--color-managed")
+                process_env = os.environ.copy()
+                process_env["TMPDIR"] = str(self.directory)
+                process_env["XDG_CACHE_HOME"] = str(self.directory / "palette-cache")
+                try:
+                    result = subprocess.run(
+                        command, cwd=str(ROOT), capture_output=True,
+                        text=True, encoding="utf-8", errors="replace",
+                        timeout=120, env=process_env,
+                    )
+                except subprocess.TimeoutExpired:
+                    return source_path, False
+                if result.returncode:
+                    return source_path, False
+                if not self._valid_decoded_ppm(temporary_path):
+                    return source_path, False
+                os.chmod(temporary_path, 0o600)
+                os.replace(temporary_path, cache_path)
+                return cache_path, True
+            finally:
+                temporary_path.unlink(missing_ok=True)
+
+    def invalidate_decoded_sources(self, image_id):
+        with self.decoded_source_lock:
+            for stale_path in self.decoded_source_directory.glob(f"{image_id}-*.ppm"):
+                stale_path.unlink(missing_ok=True)
+
     def source_thumbnail(self, image_id, auto_orient, color_managed):
         mode = f"{'oriented' if auto_orient else 'stored'}-{'managed' if color_managed else 'plain'}"
         source_path = self.directory / f"{image_id}.image"
@@ -977,11 +1074,15 @@ class ImageSession:
             os.close(descriptor)
             temporary_path = Path(temporary_name)
             try:
-                command = [str(self.converter), "--thumbnail", str(source_path),
+                normalized_path, normalized = self.normalized_source(
+                    image_id, auto_orient, color_managed,
+                )
+                thumbnail_source = normalized_path if normalized else source_path
+                command = [str(self.converter), "--thumbnail", str(thumbnail_source),
                            str(temporary_path), str(SOURCE_THUMBNAIL_MAX_EDGE)]
-                if not is_ppm and auto_orient:
+                if not normalized and not is_ppm and auto_orient:
                     command.append("--auto-orient")
-                if not is_ppm and color_managed:
+                if not normalized and not is_ppm and color_managed:
                     command.append("--color-managed")
                 process_env = os.environ.copy()
                 process_env["TMPDIR"] = str(self.directory)
@@ -1196,9 +1297,19 @@ class ConversionQueue:
         try:
             settings = copy.deepcopy(variant["settings"])
             settings["_effective_orientation"] = variant["page_orientation"]
+            input_path, normalized = self.session.normalized_source(
+                image["id"],
+                settings["auto_orient"] and not settings["use_stored_orientation"],
+                settings["color_managed"] and not settings["retry_without_color_profile"],
+            )
+            if normalized:
+                settings["auto_orient"] = False
+                settings["use_stored_orientation"] = True
+                settings["color_managed"] = False
+                settings["retry_without_color_profile"] = False
             command = settings_to_pdf_command(
                 settings,
-                self.session.directory / f"{image['id']}.image",
+                input_path,
                 staged_pdf,
                 text_path,
                 profile_path,
@@ -1433,9 +1544,19 @@ class PreviewQueue:
             thumbnail_path = Path(thumbnail_name)
             settings = copy.deepcopy(variant["settings"])
             settings["_effective_orientation"] = variant["page_orientation"]
+            input_path, normalized = self.session.normalized_source(
+                image_id,
+                settings["auto_orient"] and not settings["use_stored_orientation"],
+                settings["color_managed"] and not settings["retry_without_color_profile"],
+            )
+            if normalized:
+                settings["auto_orient"] = False
+                settings["use_stored_orientation"] = True
+                settings["color_managed"] = False
+                settings["retry_without_color_profile"] = False
             command = settings_to_pdf_command(
                 settings,
-                self.session.directory / f"{image_id}.image",
+                input_path,
                 pdf_path,
                 text_path,
                 profile_path,

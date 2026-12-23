@@ -73,6 +73,34 @@ class LocalAppTests(unittest.TestCase):
     def add(self, data, name="image.png"):
         return self.images.add(io.BytesIO(data), name)
 
+    def test_decoded_source_cache_reuse_key_separation_and_cleanup(self):
+        image = self.add(png(3, 2, 6), "normalized.png")
+        plain_stored, plain_stored_normalized = self.images.normalized_source(image["id"], False, False)
+        plain_oriented, plain_oriented_normalized = self.images.normalized_source(image["id"], True, False)
+        managed_oriented, managed_oriented_normalized = self.images.normalized_source(image["id"], True, True)
+        self.assertTrue(all((plain_stored_normalized, plain_oriented_normalized, managed_oriented_normalized)))
+        self.assertNotEqual(plain_stored, plain_oriented)
+        self.assertNotEqual(plain_oriented, managed_oriented)
+
+        repeated, repeated_normalized = self.images.normalized_source(image["id"], True, False)
+        self.assertTrue(repeated_normalized)
+        self.assertEqual(repeated, plain_oriented)
+
+        cache_files = list((self.session.path / "decoded-sources").glob(f"{image['id']}-*.ppm"))
+        self.assertEqual(len(cache_files), 3)
+        self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in cache_files))
+
+        self.images.invalidate_decoded_sources(image["id"])
+        self.assertEqual(list((self.session.path / "decoded-sources").glob(f"{image['id']}-*.ppm")), [])
+
+    def test_decoded_source_cache_fallback_to_original(self):
+        image = self.add(png(3, 2), "fallback.png")
+        original = self.session.path / f"{image['id']}.image"
+        with mock.patch.object(local_app.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="decode failed", stdout="")):
+            path, normalized = self.images.normalized_source(image["id"], True, True)
+        self.assertFalse(normalized)
+        self.assertEqual(path, original)
+
     def test_ppm_source_thumbnail_endpoint_auth_cache_and_limits(self):
         server = local_app.AppServer(self.images)
         thread = threading.Thread(target=server.serve_forever)

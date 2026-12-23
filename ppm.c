@@ -51,6 +51,9 @@ typedef struct {
     struct stat inputStat;
     FILE *luminance;
     FILE *rgb;
+    FILE *normalized;
+    off_t normalizedDataOffset;
+    const char *normalizedPath;
     bool colorAware;
     bool invert;
     bool autoOrient;
@@ -195,13 +198,55 @@ static bool startImage(Image *img)
             return false;
         }
     }
+    if (img->normalizedPath) {
+        int fd = open(img->normalizedPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            fprintf(stderr, "Unable to create normalized image: %s\n", strerror(errno));
+            return false;
+        }
+        img->normalized = fdopen(fd, "wb");
+        if (!img->normalized) {
+            fprintf(stderr, "Unable to open normalized image: %s\n", strerror(errno));
+            close(fd);
+            return false;
+        }
+        if (fprintf(img->normalized, "P6\n%zu %zu\n65535\n", img->width, img->height) < 0) {
+            fprintf(stderr, "Unable to write normalized image header\n");
+            return false;
+        }
+        img->normalizedDataOffset = ftello(img->normalized);
+    }
     img->minLuminance = UINT32_MAX;
     img->maxLuminance = 0;
     return true;
 }
 
+static bool writeNormalizedPixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
+{
+    if (!img->normalized)
+        return true;
+    uint32_t scale = img->maxValue ? (uint32_t)img->maxValue : 65535u;
+    uint16_t bytes[3] = {
+        (uint16_t)((r * 65535u + scale / 2) / scale),
+        (uint16_t)((g * 65535u + scale / 2) / scale),
+        (uint16_t)((b * 65535u + scale / 2) / scale)
+    };
+    unsigned char output[6] = {
+        (unsigned char)(bytes[0] >> 8), (unsigned char)(bytes[0] & 0xff),
+        (unsigned char)(bytes[1] >> 8), (unsigned char)(bytes[1] & 0xff),
+        (unsigned char)(bytes[2] >> 8), (unsigned char)(bytes[2] & 0xff)
+    };
+    if (fwrite(output, sizeof(output), 1, img->normalized) != 1) {
+        fprintf(stderr, "Unable to write normalized image raster\n");
+        return false;
+    }
+    return true;
+}
+
 static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
 {
+    if (img->normalized && !writeNormalizedPixel(img, r, g, b))
+        return false;
     if (img->invert) {
         r = (uint32_t)img->maxValue - r;
         g = (uint32_t)img->maxValue - g;
@@ -249,6 +294,29 @@ static bool stagePixel(Image *img, uint32_t r, uint32_t g, uint32_t b)
             }
         }
         size_t index = outputY * img->width + outputX;
+        if (img->normalized) {
+            uint32_t scale = img->maxValue ? (uint32_t)img->maxValue : 65535u;
+            if (index > (size_t)INT64_MAX / 6 ||
+                fseeko(img->normalized,
+                       img->normalizedDataOffset + (off_t)(index * 6), SEEK_SET) != 0) {
+                fprintf(stderr, "Unable to seek normalized image raster\n");
+                return false;
+            }
+            uint16_t bytes[3] = {
+                (uint16_t)((r * 65535u + scale / 2) / scale),
+                (uint16_t)((g * 65535u + scale / 2) / scale),
+                (uint16_t)((b * 65535u + scale / 2) / scale)
+            };
+            unsigned char output[6] = {
+                (unsigned char)(bytes[0] >> 8), (unsigned char)(bytes[0] & 0xff),
+                (unsigned char)(bytes[1] >> 8), (unsigned char)(bytes[1] & 0xff),
+                (unsigned char)(bytes[2] >> 8), (unsigned char)(bytes[2] & 0xff)
+            };
+            if (fwrite(output, sizeof(output), 1, img->normalized) != 1) {
+                fprintf(stderr, "Unable to write normalized image raster\n");
+                return false;
+            }
+        }
         if (img->thumbnailPixels) {
             unsigned char *pixel = img->thumbnailPixels + index * 4;
             pixel[0] = r > 255u ? 255u : (unsigned char)r;
@@ -3265,6 +3333,35 @@ static bool parsePositiveMetric(const char *text, long double *value)
 
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && strcmp(argv[1], "--normalize") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "Usage: %s --normalize <input_image> <output_ppm> "
+                            "[--auto-orient] [--color-managed]\n", argv[0]);
+            return 1;
+        }
+        Image img = {0};
+        img.normalizedPath = argv[3];
+        for (int i = 4; i < argc; ++i) {
+            if (strcmp(argv[i], "--auto-orient") == 0 && !img.autoOrient)
+                img.autoOrient = true;
+            else if (strcmp(argv[i], "--color-managed") == 0 && !img.colorManaged)
+                img.colorManaged = true;
+            else {
+                fprintf(stderr, "Invalid normalize option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        bool success = readImage(argv[2], &img, false);
+        if (img.normalized && fclose(img.normalized) != 0) {
+            fprintf(stderr, "Unable to finish normalized image\n");
+            success = false;
+        }
+        if (img.luminance && fclose(img.luminance) != 0)
+            success = false;
+        if (img.rgb && fclose(img.rgb) != 0)
+            success = false;
+        return success ? 0 : 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "--thumbnail") == 0) {
         Image img = {0};
         if (argc < 5 || !parsePositiveSize(argv[4], &img.thumbnailMaxEdge) ||
