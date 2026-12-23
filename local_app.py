@@ -927,6 +927,22 @@ class ImageSession:
             image = self.images.get(image_id)
             return json.loads(json.dumps(image)) if image is not None else None
 
+    def remove_image(self, image_id):
+        if not re.fullmatch(r"[0-9a-f]{32}", image_id):
+            raise KeyError("Image not found.")
+        with self.lock:
+            if image_id not in self.images:
+                raise KeyError("Image not found.")
+            with self.source_thumbnail_lock:
+                with self.decoded_source_lock:
+                    for path in self.source_thumbnail_directory.glob(f"{image_id}-*.png"):
+                        path.unlink(missing_ok=True)
+                    for path in self.decoded_source_directory.glob(f"{image_id}-*.ppm"):
+                        path.unlink(missing_ok=True)
+                    (self.directory / f"{image_id}.image").unlink(missing_ok=True)
+            del self.images[image_id]
+        return {"removed": True}
+
     @staticmethod
     def _valid_source_thumbnail(data):
         if not (29 <= len(data) <= SOURCE_THUMBNAIL_MAX_BYTES):
@@ -1201,6 +1217,14 @@ class ConversionQueue:
             self.order.remove(job_id)
             return {"removed": True}
 
+    def remove_image(self, image_id):
+        with self.lock:
+            if any(job["image_id"] == image_id and
+                   job["status"] in ("queued", "running", "cancel_requested")
+                   for job in self.jobs.values()):
+                raise ValueError("Cannot delete an image with active conversion jobs.")
+            return self.session.remove_image(image_id)
+
     def start(self, policy="ask"):
         if policy not in ("ask", "replace", "rename", "skip"):
             raise ValueError("Choose replace, rename, or skip for filename conflicts.")
@@ -1257,6 +1281,8 @@ class ConversionQueue:
         if not jobs:
             raise ValueError("No jobs to generate.")
         with self.lock:
+            if any(self.session.get(job["image_id"]) is None for job in jobs):
+                raise ValueError("An image was deleted before generation started. Try again.")
             for job in jobs:
                 self.jobs[job["id"]] = job
                 self.order.append(job["id"])
@@ -2195,6 +2221,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(409, {"error": str(exc)})
             except OSError as exc:
                 self.json_response(500, {"error": f"Unable to discard completed PDF: {exc}"})
+            return
+        match = re.fullmatch(r"/api/images/([0-9a-f]{32})", self.path)
+        if match:
+            try:
+                self.json_response(200, self.server.queue.remove_image(match.group(1)))
+            except KeyError as exc:
+                self.json_response(404, {"error": str(exc)})
+            except ValueError as exc:
+                self.json_response(409, {"error": str(exc)})
+            except OSError as exc:
+                self.json_response(500, {"error": f"Unable to delete image: {exc}"})
             return
         match = re.fullmatch(
             r"/api/images/([0-9a-f]{32})/variants/([0-9a-f]{32})",

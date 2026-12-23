@@ -133,7 +133,10 @@ effective orientation, settings, and renderer version. Returning to the exact
 settings of a cached preview restores it without conversion. Original and Preview
 appear side by side when space allows, stacking on narrow screens. Preview work
 does not affect final PDF jobs.
-Variants can be added, duplicated, renamed, and removed. Batch and
+Variants can be added, duplicated, renamed, and removed, but each image must retain
+at least one variant. The trash button removes an image and all its variants after
+confirmation; images with active conversion jobs cannot be removed until those
+jobs finish or are canceled. Completed PDFs and their jobs are kept. Batch and
 per-variant destinations are available for browser downloads or a local folder
 selected with the system folder chooser. The selected batch folder and each
 job's effective destination are shown in the app.

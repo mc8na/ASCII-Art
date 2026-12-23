@@ -73,6 +73,157 @@ class LocalAppTests(unittest.TestCase):
     def add(self, data, name="image.png"):
         return self.images.add(io.BytesIO(data), name)
 
+    def test_image_removal_cleans_only_its_source_and_caches(self):
+        image = self.add(png(3, 2), "removed.png")
+        other = self.add(png(2, 2), "kept.png")
+        source = self.session.path / f"{image['id']}.image"
+        thumbnail = list(self.images.source_thumbnail_directory.glob(f"{image['id']}-*.png"))
+        decoded = list(self.images.decoded_source_directory.glob(f"{image['id']}-*.ppm"))
+        preview = local_app.PreviewQueue(self.images).cache_path("a" * 64)
+        preview.write_bytes(b"shared preview")
+        self.assertTrue(thumbnail)
+        self.assertTrue(decoded)
+        self.assertEqual(self.images.remove_image(image["id"]), {"removed": True})
+        self.assertIsNone(self.images.get(image["id"]))
+        self.assertFalse(source.exists())
+        self.assertTrue(all(not path.exists() for path in thumbnail + decoded))
+        self.assertTrue((self.session.path / f"{other['id']}.image").exists())
+        self.assertEqual(preview.read_bytes(), b"shared preview")
+        with self.assertRaises(KeyError):
+            self.images.remove_image(image["id"])
+        with self.assertRaises(KeyError):
+            self.images.remove_image("../outside")
+
+    def test_image_removal_rejects_active_jobs(self):
+        image = self.add(png(3, 2))
+        queue = local_app.ConversionQueue(self.images)
+        for status in ("queued", "running", "cancel_requested"):
+            with self.subTest(status=status):
+                queue.jobs["job"] = {"image_id": image["id"], "status": status}
+                with self.assertRaises(ValueError):
+                    queue.remove_image(image["id"])
+                self.assertIsNotNone(self.images.get(image["id"]))
+        queue.jobs["job"]["status"] = "completed"
+        queue.remove_image(image["id"])
+        self.assertIn("job", queue.jobs)
+
+    def test_queue_rechecks_images_before_enqueuing(self):
+        image = self.add(png(3, 2))
+        queue = local_app.ConversionQueue(self.images)
+        with mock.patch.object(self.images, "collision_report", return_value={"conflicts": []}), \
+             mock.patch.object(self.images, "list_images", return_value=[image]):
+            queue.remove_image(image["id"])
+            with self.assertRaisesRegex(ValueError, "deleted"):
+                queue.start()
+        self.assertEqual(queue.snapshot(), [])
+
+    def test_image_delete_http_auth_missing_conflict_and_completed_job(self):
+        image = self.add(png(3, 2), "removed.png")
+        server = local_app.AppServer(self.images)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        auth = {"X-Session-Token": server.token, "Origin": server.origin}
+
+        def delete(image_id, headers=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            connection.request("DELETE", f"/api/images/{image_id}", headers=headers or {})
+            response = connection.getresponse()
+            data = json.loads(response.read())
+            connection.close()
+            return response.status, data
+
+        self.assertEqual(delete(image["id"])[0], 403)
+        self.assertEqual(delete(image["id"], {**auth, "Origin": "https://evil.test"})[0], 403)
+        self.assertEqual(delete("0" * 32, auth)[0], 404)
+        pdf = self.session.path / "completed.pdf"
+        pdf.write_bytes(b"%PDF-test")
+        server.queue.jobs["job"] = {
+            "id": "job", "image_id": image["id"], "status": "running", "output": str(pdf),
+        }
+        server.queue.order.append("job")
+        self.assertEqual(delete(image["id"], auth)[0], 409)
+        self.assertIsNotNone(self.images.get(image["id"]))
+        server.queue.jobs["job"]["status"] = "completed"
+        self.assertEqual(delete(image["id"], auth), (200, {"removed": True}))
+        self.assertTrue(pdf.exists())
+        self.assertEqual(server.queue.snapshot()[0]["status"], "completed")
+        self.assertEqual(delete(image["id"], auth)[0], 404)
+
+    def test_frontend_image_deletion_and_variant_controls_contract(self):
+        app = (ROOT / "web/app.js").read_text()
+        rows = app[app.index("function renderImages()"):app.index("function render(options = {})")]
+        deletion = app[app.index("async function deleteImage("):app.index("function renderImages()")]
+        render = app[app.index("function render(options = {})"):app.index("async function addFiles")]
+        self.assertIn('discard.className = "job-discard image-discard"', rows)
+        self.assertIn('discard.setAttribute("aria-label", `Delete ${image.name}`)', rows)
+        self.assertIn('discard.title = `Delete ${image.name}`', rows)
+        self.assertIn('discard.append(trashIcon())', rows)
+        self.assertIn('row.append(button, discard)', rows)
+        self.assertIn('deleteImage(image, discard)', rows)
+        self.assertIn('confirm(`Delete ${image.name} and its ${count}', deletion)
+        self.assertIn('request(`/api/images/${image.id}`, { method: "DELETE" })', deletion)
+        self.assertIn('URL.revokeObjectURL(thumbnail)', deletion)
+        self.assertIn('asciiPreviewStates.delete(variant.id)', deletion)
+        self.assertIn('appliedSettings.delete(variant.id)', deletion)
+        self.assertIn('URL.revokeObjectURL(url)', deletion)
+        self.assertIn('message(`Unable to delete ${image.name}: ${error.message}`)', deletion)
+        self.assertIn('$("remove-variant").disabled = !image || (image.variants?.length || 1) <= 1', render)
+
+    def test_frontend_remove_variant_state_tracks_selection_and_variant_count(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is unavailable for frontend behavior test")
+        app = (ROOT / "web/app.js").read_text()
+        render = app[app.index("function render(options = {})"):app.index("async function addFiles")]
+        subprocess.run([node, "-e", """
+const assert = require('assert');
+const controls = new Map();
+function element() {
+    return { classList: { toggle() {} }, replaceChildren() {}, append() {}, removeAttribute() {} };
+}
+function $(id) { if (!controls.has(id)) controls.set(id, element()); return controls.get(id); }
+const document = { createElement: element };
+const first = { id: 'first', name: 'first', effective_dimensions: [1, 1], variants: [
+    { id: 'one', settings: {} }
+] };
+const second = { id: 'second', name: 'second', effective_dimensions: [1, 1], variants: [
+    { id: 'two', settings: {} }, { id: 'three', settings: {} }
+] };
+const images = [first, second];
+let selected = first.id;
+const selectedVariants = new Map();
+const appliedSettings = new Map();
+const thumbnails = new Map();
+function currentVariant() {
+    const image = images.find(item => item.id === selected);
+    return image.variants.find(item => item.id === selectedVariants.get(image.id)) || image.variants[0];
+}
+function renderImages() {}
+function updateSettingsState() {}
+function canonicalSettings(settings) { return settings; }
+function loadThumbnail() { return Promise.resolve(); }
+function loadSettings() {}
+let variantFileRenders = 0;
+function renderVariantFiles() { variantFileRenders++; }
+function renderAsciiPreview() {}
+""" + render + """
+render();
+assert.strictEqual($('remove-variant').disabled, true);
+selected = second.id;
+render();
+assert.strictEqual($('remove-variant').disabled, false);
+second.variants.pop();
+render();
+assert.strictEqual($('remove-variant').disabled, true);
+selected = null;
+render();
+assert.strictEqual($('remove-variant').disabled, true);
+assert.strictEqual(variantFileRenders, 4);
+"""], check=True, capture_output=True, text=True)
+
     def test_decoded_source_cache_reuse_key_separation_and_cleanup(self):
         image = self.add(png(3, 2, 6), "normalized.png")
         plain_stored, plain_stored_normalized = self.images.normalized_source(image["id"], False, False)

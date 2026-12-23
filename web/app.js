@@ -11,6 +11,7 @@ if (token) {
 const images = [];
 const thumbnails = new Map();
 const thumbnailModes = new Map();
+const deletingImages = new Set();
 let fonts = [];
 let selected = null;
 const selectedVariants = new Map();
@@ -580,6 +581,85 @@ function updateImageActionButtons() {
   $("check-collisions").disabled = variantCount === 0;
 }
 
+function trashIcon() {
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("class", "trash-icon");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  icon.setAttribute("focusable", "false");
+  icon.innerHTML = '<path d="M4.5 7.5h15M9 7.5V5.75c0-.97.78-1.75 1.75-1.75h2.5C14.22 4 15 4.78 15 5.75V7.5"/><path class="trash-body" d="m6.75 7.75.8 11.05c.05.68.62 1.2 1.3 1.2h6.3c.68 0 1.25-.52 1.3-1.2l.8-11.05"/><path d="M10 10.5v6.25M14 10.5v6.25"/>';
+  return icon;
+}
+
+async function deleteImage(image, button) {
+  if (deletingImages.has(image.id)) return;
+  const count = image.variants?.length || 1;
+  if (!confirm(`Delete ${image.name} and its ${count} variant${count === 1 ? "" : "s"}?`)) return;
+  const focusedAtStart = document.activeElement === button;
+  deletingImages.add(image.id);
+  button.disabled = true;
+  try {
+    await Promise.all((image.variants || [image.variant]).map((variant) => flushPendingSettings(variant.id)));
+    await request(`/api/images/${image.id}`, { method: "DELETE" });
+    const index = images.findIndex((item) => item.id === image.id);
+    if (index < 0) return;
+    const focusRow = ($("image-list").contains(document.activeElement) &&
+      document.activeElement.closest("[data-image-id]")?.dataset.imageId === image.id) ||
+      (focusedAtStart && (document.activeElement === document.body || !document.activeElement.isConnected));
+    const [removed] = images.splice(index, 1);
+    const thumbnail = thumbnails.get(image.id);
+    if (thumbnail) URL.revokeObjectURL(thumbnail);
+    thumbnails.delete(image.id);
+    thumbnailModes.delete(image.id);
+    selectedVariants.delete(image.id);
+    const previewKeys = new Set();
+    for (const variant of removed.variants || [removed.variant]) {
+      const state = asciiPreviewStates.get(variant.id);
+      if (state?.key) previewKeys.add(state.key);
+      for (const [key, url] of asciiPreviewObjectUrls) {
+        if (state?.url === url) previewKeys.add(key);
+      }
+      asciiPreviewStates.delete(variant.id);
+      appliedSettings.delete(variant.id);
+      const timer = settingsApplyTimers.get(variant.id);
+      if (timer) clearTimeout(timer);
+      settingsApplyTimers.delete(variant.id);
+      settingsApplyPending.delete(variant.id);
+    }
+    for (const key of previewKeys) {
+      const url = asciiPreviewObjectUrls.get(key);
+      if ([...asciiPreviewStates.values()].some((state) => state.key === key || (url && state.url === url))) continue;
+      if (url) URL.revokeObjectURL(url);
+      asciiPreviewObjectUrls.delete(key);
+    }
+    if (selected === image.id) {
+      ++asciiPreviewSequence;
+      selected = images[Math.min(index, images.length - 1)]?.id || null;
+      if (!selected) {
+        $("preview").removeAttribute("src");
+        $("ascii-preview-image").removeAttribute("src");
+      }
+    }
+    render();
+    if (focusRow) {
+      const next = images[Math.min(index, images.length - 1)];
+      const row = Array.from($("image-list").children).find((item) => item.dataset.imageId === next?.id);
+      (row?.querySelector(".image-select") || $("file-picker")).focus();
+    }
+  } catch (error) {
+    message(`Unable to delete ${image.name}: ${error.message}`);
+    button.disabled = false;
+  } finally {
+    deletingImages.delete(image.id);
+    const row = Array.from($("image-list").children).find((item) => item.dataset.imageId === image.id);
+    if (row) {
+      const discard = row.querySelector(".image-discard");
+      discard.disabled = false;
+      if (focusedAtStart && document.activeElement === document.body) discard.focus();
+    }
+  }
+}
+
 function renderImages() {
   updateImageActionButtons();
   $("image-count").textContent = images.length;
@@ -587,7 +667,7 @@ function renderImages() {
   const list = $("image-list");
   const focusedControl = list.contains(document.activeElement) ? {
     imageId: document.activeElement.closest("[data-image-id]")?.dataset.imageId,
-    selector: ".image-select",
+    selector: document.activeElement.classList.contains("image-discard") ? ".image-discard" : ".image-select",
   } : null;
   list.replaceChildren();
   for (const image of images) {
@@ -631,7 +711,15 @@ function renderImages() {
       selected = image.id;
       render();
     });
-    row.append(button);
+    const discard = document.createElement("button");
+    discard.type = "button";
+    discard.className = "job-discard image-discard";
+    discard.disabled = deletingImages.has(image.id);
+    discard.setAttribute("aria-label", `Delete ${image.name}`);
+    discard.title = `Delete ${image.name}`;
+    discard.append(trashIcon());
+    discard.addEventListener("click", () => deleteImage(image, discard));
+    row.append(button, discard);
     list.append(row);
   }
   if (focusedControl?.imageId) {
@@ -642,9 +730,11 @@ function renderImages() {
 function render(options = {}) {
   renderImages();
   const image = images.find((item) => item.id === selected);
+  $("remove-variant").disabled = !image || (image.variants?.length || 1) <= 1;
   $("settings").hidden = !image;
   $("empty-settings").hidden = !!image;
   if (!image) {
+    renderVariantFiles();
     updateSettingsState();
     return;
   }
@@ -1595,13 +1685,7 @@ function renderJobs(jobs) {
       discard.className = "job-discard";
       discard.setAttribute("aria-label", `Discard ${job.filename}`);
       discard.title = localDestination ? "Remove job; keep local PDF" : "Delete session PDF and remove job";
-      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      icon.setAttribute("class", "trash-icon");
-      icon.setAttribute("viewBox", "0 0 24 24");
-      icon.setAttribute("aria-hidden", "true");
-      icon.setAttribute("focusable", "false");
-      icon.innerHTML = '<path d="M4.5 7.5h15M9 7.5V5.75c0-.97.78-1.75 1.75-1.75h2.5C14.22 4 15 4.78 15 5.75V7.5"/><path class="trash-body" d="m6.75 7.75.8 11.05c.05.68.62 1.2 1.3 1.2h6.3c.68 0 1.25-.52 1.3-1.2l.8-11.05"/><path d="M10 10.5v6.25M14 10.5v6.25"/>';
-      discard.append(icon);
+      discard.append(trashIcon());
       discard.addEventListener("click", async () => {
         const confirmation = localDestination ?
           `Remove ${job.filename} from this list? The PDF will remain in ${job.destination.folder}.` :
