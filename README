@@ -138,10 +138,13 @@ per-variant destinations are available for browser downloads or a local folder
 selected with the system folder chooser. The selected batch folder and each
 job's effective destination are shown in the app.
 Filename conflicts are detected within a batch and against existing local PDFs.
-Generation runs variants sequentially through the existing CLI with argument
-arrays. Completed browser-destination PDFs can be previewed or downloaded
-individually and are the only PDFs included in a ZIP. Local-folder PDFs are
-published there and have no browser preview or download actions. Discarding a
+Generation runs variants concurrently through the existing CLI with argument
+arrays. The local app uses 2 worker threads/subprocesses by default. Set
+`ASCII_ART_WORKERS=N` to choose an integer from 1 through 8; values outside that
+range are constrained to the limit. Worker changes apply only while no jobs are active.
+Completed browser-destination PDFs can be previewed or downloaded individually
+and are the only PDFs included in a ZIP. Local-folder PDFs are published there
+and have no browser preview or download actions. Discarding a
 browser job deletes its retained session PDF; discarding a local-folder job only
 removes the job from the app and leaves the PDF in its destination. Text grids
 and palettes remain temporary session artifacts.

@@ -1002,7 +1002,7 @@ class ImageSession:
         except (OSError, ValueError):
             return False
 
-    def normalized_source(self, image_id, auto_orient, color_managed):
+    def normalized_source(self, image_id, auto_orient, color_managed, process_callback=None):
         source_path = self.directory / f"{image_id}.image"
         if not source_path.is_file() or media_type(source_path) == "image/x-portable-pixmap":
             return source_path, False
@@ -1030,11 +1030,31 @@ class ImageSession:
                 process_env["TMPDIR"] = str(self.directory)
                 process_env["XDG_CACHE_HOME"] = str(self.directory / "palette-cache")
                 try:
-                    result = subprocess.run(
-                        command, cwd=str(ROOT), capture_output=True,
-                        text=True, encoding="utf-8", errors="replace",
-                        timeout=120, env=process_env,
-                    )
+                    if process_callback is None:
+                        result = subprocess.run(
+                            command, cwd=str(ROOT), capture_output=True,
+                            text=True, encoding="utf-8", errors="replace",
+                            timeout=120, env=process_env,
+                        )
+                    else:
+                        process = subprocess.Popen(
+                            command, cwd=str(ROOT), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", env=process_env,
+                        )
+                        process_callback(process)
+                        try:
+                            stdout, stderr = process.communicate(timeout=120)
+                        except subprocess.TimeoutExpired:
+                            process.terminate()
+                            stdout, stderr = process.communicate()
+                            return source_path, False
+                        class NormalizeResult:
+                            pass
+                        result = NormalizeResult()
+                        result.returncode = process.returncode
+                        result.stdout = stdout
+                        result.stderr = stderr
                 except subprocess.TimeoutExpired:
                     return source_path, False
                 if result.returncode:
@@ -1120,14 +1140,41 @@ class ImageSession:
             return json.loads(json.dumps(list(self.images.values())))
 
 
+def conversion_worker_count():
+    raw = os.environ.get("ASCII_ART_WORKERS", "2")
+    try:
+        count = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, min(count, 8))
+
+
 class ConversionQueue:
-    def __init__(self, session):
+    def __init__(self, session, worker_count=None):
         self.session = session
         self.lock = threading.Lock()
+        self.publication_lock = threading.Lock()
         self.jobs = {}
         self.order = []
-        self.process = None
-        self.worker = None
+        self.processes = {}
+        self.workers = {}
+        self.worker_count = (conversion_worker_count() if worker_count is None
+                            else self._validate_worker_count(worker_count))
+
+    @staticmethod
+    def _validate_worker_count(worker_count):
+        if type(worker_count) is not int or not 1 <= worker_count <= 8:
+            raise ValueError("Worker count must be an integer from 1 through 8.")
+        return worker_count
+
+    def set_worker_count(self, worker_count):
+        worker_count = self._validate_worker_count(worker_count)
+        with self.lock:
+            if any(self.jobs[job_id]["status"] in ("queued", "running", "cancel_requested")
+                   for job_id in self.order):
+                raise ValueError("Worker count can only change when no jobs are active.")
+            self.worker_count = worker_count
+        self._ensure_workers()
 
     def snapshot(self):
         with self.lock:
@@ -1213,39 +1260,52 @@ class ConversionQueue:
             for job in jobs:
                 self.jobs[job["id"]] = job
                 self.order.append(job["id"])
-            if self.worker is None or not self.worker.is_alive():
-                self.worker = threading.Thread(target=self._run, daemon=True)
-                self.worker.start()
+        self._ensure_workers()
         return [job["id"] for job in jobs]
 
     def cancel(self, job_id):
         process = None
-        with self.lock:
-            job = self.jobs.get(job_id)
-            if job is None:
-                raise KeyError("Job not found.")
-            if job["status"] == "queued":
-                job["status"] = "canceled"
-                job["message"] = "Canceled before conversion started."
-            elif job["status"] == "running":
-                job["status"] = "cancel_requested"
-                job["message"] = "Cancellation requested."
-                process = self.process
-            else:
-                process = None
+        with self.publication_lock:
+            with self.lock:
+                job = self.jobs.get(job_id)
+                if job is None:
+                    raise KeyError("Job not found.")
+                if job["status"] == "queued":
+                    job["status"] = "canceled"
+                    job["message"] = "Canceled before conversion started."
+                elif job["status"] == "running":
+                    job["status"] = "cancel_requested"
+                    job["message"] = "Cancellation requested."
+                    process = self.processes.get(job_id)
+                snapshot = dict(job)
         if process is not None:
             try:
                 process.terminate()
             except OSError:
                 pass
-        return dict(job)
+        return snapshot
 
     def cancel_all(self):
-        with self.lock:
-            job_ids = list(self.order)
-        for job_id in job_ids:
-            if self.jobs[job_id]["status"] in ("queued", "running"):
-                self.cancel(job_id)
+        processes = []
+        with self.publication_lock:
+            with self.lock:
+                job_ids = list(self.order)
+                for job_id in job_ids:
+                    job = self.jobs[job_id]
+                    if job["status"] == "queued":
+                        job["status"] = "canceled"
+                        job["message"] = "Canceled before conversion started."
+                    elif job["status"] == "running":
+                        job["status"] = "cancel_requested"
+                        job["message"] = "Cancellation requested."
+                        process = self.processes.get(job_id)
+                        if process is not None:
+                            processes.append(process)
+        for process in processes:
+            try:
+                process.terminate()
+            except OSError:
+                pass
         return self.snapshot()
 
     def _set_status(self, job_id, status, message="", output=None, warnings=None):
@@ -1258,17 +1318,38 @@ class ConversionQueue:
             if warnings is not None:
                 job["warnings"] = warnings
 
-    def _run(self):
+    def _ensure_workers(self):
+        with self.lock:
+            count = self.worker_count
+            for slot in range(count):
+                worker = self.workers.get(slot)
+                if worker is None or not worker.is_alive():
+                    worker = threading.Thread(target=self._run_worker, args=(slot,), daemon=True)
+                    self.workers[slot] = worker
+                    worker.start()
+
+    def _run_worker(self, slot):
         while True:
-            next_job = None
             with self.lock:
+                if slot >= self.worker_count:
+                    return
+                next_job = None
                 for job_id in self.order:
-                    if self.jobs[job_id]["status"] == "queued":
-                        next_job = self.jobs[job_id]
+                    job = self.jobs[job_id]
+                    if job["status"] == "queued":
+                        job["status"] = "running"
+                        job["message"] = "Converting..."
+                        next_job = job
                         break
-            if next_job is None:
-                return
-            self._convert(next_job)
+                if next_job is None:
+                    return
+            try:
+                self._convert(next_job)
+            except Exception as exc:
+                with self.lock:
+                    canceled = next_job["status"] == "cancel_requested"
+                self._set_status(next_job["id"], "canceled" if canceled else "failed",
+                                 "Canceled during conversion." if canceled else str(exc)[-8000:])
 
     def _convert(self, job):
         job_id = job["id"]
@@ -1284,10 +1365,10 @@ class ConversionQueue:
             self._set_status(job_id, "failed", "Variant no longer exists.")
             return
         with self.lock:
-            if job["status"] != "queued":
+            if job["status"] == "cancel_requested":
+                job["status"] = "canceled"
+                job["message"] = "Canceled before conversion started."
                 return
-            job["status"] = "running"
-            job["message"] = "Converting..."
         work = Path(tempfile.mkdtemp(prefix="ascii-job-", dir=self.session.directory))
         staged_pdf = work / "result.pdf"
         text_path = work / "result.txt"
@@ -1301,11 +1382,29 @@ class ConversionQueue:
         try:
             settings = copy.deepcopy(variant["settings"])
             settings["_effective_orientation"] = variant["page_orientation"]
+            def register_normalize_process(normalize_process):
+                with self.lock:
+                    self.processes[job_id] = normalize_process
+                    cancel_requested = job["status"] == "cancel_requested"
+                if cancel_requested:
+                    try:
+                        normalize_process.terminate()
+                    except OSError:
+                        pass
+
             input_path, normalized = self.session.normalized_source(
                 image["id"],
                 settings["auto_orient"] and not settings["use_stored_orientation"],
                 settings["color_managed"] and not settings["retry_without_color_profile"],
+                process_callback=register_normalize_process,
             )
+            with self.lock:
+                self.processes.pop(job_id, None)
+            with self.lock:
+                if job["status"] == "cancel_requested":
+                    terminal_status = "canceled"
+                    terminal_message = "Canceled during conversion."
+                    return
             if normalized:
                 settings["auto_orient"] = False
                 settings["use_stored_orientation"] = True
@@ -1333,7 +1432,13 @@ class ConversionQueue:
                 env=process_env,
             )
             with self.lock:
-                self.process = process
+                self.processes[job_id] = process
+                cancel_requested = job["status"] == "cancel_requested"
+            if cancel_requested:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
             stdout, stderr = process.communicate()
             with self.lock:
                 if job["status"] == "cancel_requested":
@@ -1357,32 +1462,52 @@ class ConversionQueue:
                 return
 
             destination = job["destination"]
-            if destination["mode"] == "folder":
+            with self.publication_lock:
                 with self.lock:
                     canceled_before_publish = job["status"] == "cancel_requested"
                 if canceled_before_publish:
                     terminal_status = "canceled"
                     terminal_message = "Canceled before PDF publication."
                     return
-                folder = self.session.validate_folder(destination["folder"])
-                target = folder / job["filename"]
-                if target.exists():
+                if destination["mode"] == "folder":
+                    folder = self.session.validate_folder(destination["folder"])
+                    target = folder / job["filename"]
                     if target.is_symlink():
                         raise ValueError("Refusing to publish over a symbolic link.")
-                    if not job["replace"]:
-                        raise ValueError(
-                            f"{job['filename']} appeared after the conflict check. "
-                            "Generation stopped; resolve the collision before retrying."
-                        )
-                os.replace(staged_pdf, target)
-                result_path = str(target)
-            else:
-                finals = self.session.directory / "final"
-                finals.mkdir(mode=0o700, exist_ok=True)
-                final = finals / f"{job_id}.pdf"
-                os.replace(staged_pdf, final)
-                result_path = str(final)
-            warnings = [line for line in stderr.splitlines() if line.strip()]
+                    publication_descriptor, publication_name = tempfile.mkstemp(
+                        prefix=".ascii-publish-", suffix=".pdf", dir=folder,
+                    )
+                    os.close(publication_descriptor)
+                    publication_temp = Path(publication_name)
+                    try:
+                        with publication_temp.open("wb") as published, staged_pdf.open("rb") as staged:
+                            shutil.copyfileobj(staged, published)
+                        os.chmod(publication_temp, 0o600)
+                        if job["replace"]:
+                            os.replace(publication_temp, target)
+                        else:
+                            try:
+                                os.link(publication_temp, target, follow_symlinks=False)
+                            except FileExistsError as exc:
+                                raise ValueError(
+                                    f"{job['filename']} appeared after the conflict check. "
+                                    "Generation stopped; resolve the collision before retrying."
+                                ) from exc
+                    finally:
+                        publication_temp.unlink(missing_ok=True)
+                    result_path = str(target)
+                else:
+                    finals = self.session.directory / "final"
+                    finals.mkdir(mode=0o700, exist_ok=True)
+                    final = finals / f"{job_id}.pdf"
+                    os.replace(staged_pdf, final)
+                    result_path = str(final)
+                warnings = [line for line in stderr.splitlines() if line.strip()]
+                with self.lock:
+                    job["status"] = "completed"
+                    job["message"] = "PDF generated successfully."
+                    job["output"] = result_path
+                    job["warnings"] = warnings
             with self.lock:
                 cancellation_arrived = job["status"] == "cancel_requested"
             success_message = (
@@ -1403,8 +1528,7 @@ class ConversionQueue:
             profile_path.unlink(missing_ok=True)
             shutil.rmtree(work, ignore_errors=True)
             with self.lock:
-                if self.process is process:
-                    self.process = None
+                self.processes.pop(job_id, None)
                 if terminal_metadata_error:
                     job["metadata_error"] = terminal_metadata_error
             self._set_status(job_id, terminal_status, terminal_message,

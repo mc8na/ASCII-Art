@@ -624,6 +624,105 @@ class LocalAppTests(unittest.TestCase):
         queued = queue.cancel(ids[0])
         self.assertIn(queued["status"], ("completed", "failed", "canceled"))
 
+    def test_queue_bounded_workers_and_out_of_order_completion(self):
+        image = self.add(png(3, 2), "workers.png")
+        self.images.add_variant(image["id"], "Second")
+        self.images.add_variant(image["id"], "Third")
+        queue = local_app.ConversionQueue(self.images, worker_count=2)
+        active = {"count": 0, "maximum": 0}
+        active_lock = threading.Lock()
+        completion_order = []
+        test_state = {"started_ids": [], "ready": threading.Event()}
+
+        def fake_convert(job):
+            test_state["ready"].wait(2)
+            with active_lock:
+                active["count"] += 1
+                active["maximum"] = max(active["maximum"], active["count"])
+            if job["id"] == test_state["started_ids"][0]:
+                time.sleep(0.15)
+            else:
+                time.sleep(0.02)
+            with active_lock:
+                active["count"] -= 1
+                completion_order.append(job["id"])
+            queue._set_status(job["id"], "completed", "PDF generated successfully.")
+
+        queue._convert = fake_convert
+        ids = queue.start("rename")
+        test_state["started_ids"] = ids
+        test_state["ready"].set()
+        with self.assertRaises(ValueError):
+            queue.set_worker_count(1)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            snapshot = queue.snapshot()
+            if all(job["status"] not in ("queued", "running", "cancel_requested")
+                   for job in snapshot):
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(active["maximum"], 2)
+        self.assertNotEqual(completion_order[0], ids[0])
+        self.assertTrue(all(job["status"] == "completed" for job in snapshot))
+        queue.set_worker_count(1)
+        self.assertEqual(queue.worker_count, 1)
+
+    def test_queue_cancel_running_job_only(self):
+        image = self.add(png(3, 2), "cancel-process.png")
+        self.images.add_variant(image["id"], "Second")
+        queue = local_app.ConversionQueue(self.images, worker_count=2)
+
+        class FakeProcess:
+            def __init__(self):
+                self.terminated = 0
+            def terminate(self):
+                self.terminated += 1
+
+        processes = {}
+        events = {}
+
+        def fake_convert(job):
+            fake = FakeProcess()
+            event = threading.Event()
+            events[job["id"]] = event
+            processes[job["id"]] = fake
+            with queue.lock:
+                queue.processes[job["id"]] = fake
+                canceled = job["status"] == "cancel_requested"
+            if canceled:
+                fake.terminate()
+            event.wait(2)
+            with queue.lock:
+                canceled = job["status"] == "cancel_requested"
+            queue._set_status(job["id"], "canceled" if canceled else "completed",
+                               "Canceled during conversion." if canceled else "PDF generated successfully.")
+
+        queue._convert = fake_convert
+        ids = queue.start("rename")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            snapshot = queue.snapshot()
+            if all(job["status"] == "running" for job in snapshot):
+                break
+            time.sleep(0.01)
+        canceled = queue.cancel(ids[0])
+        self.assertEqual(canceled["status"], "cancel_requested")
+        for job_id, event in events.items():
+            if job_id == ids[0]:
+                event.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            snapshot = queue.snapshot()
+            if snapshot[0]["status"] == "canceled":
+                break
+            time.sleep(0.01)
+        self.assertEqual(snapshot[0]["status"], "canceled")
+        self.assertEqual(processes[ids[0]].terminated, 1)
+        queue.cancel_all()
+        for event in events.values():
+            event.set()
+
     def test_phase6_security_conflict_recheck_and_no_shell_execution(self):
         image = self.add(png(3, 2), "security.png")
         variant = image["variant"]
