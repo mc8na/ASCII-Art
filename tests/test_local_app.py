@@ -490,11 +490,12 @@ assert.strictEqual(variantFileRenders, 4);
         self.assertIn("notification-dismiss", app)
         self.assertIn("function updateImageActionButtons()", app)
         self.assertIn('$("generate").disabled = variantCount === 0;', app)
-        self.assertIn('$("check-collisions").disabled = variantCount === 0;', app)
+        self.assertNotIn("checkCollisions", app)
+        self.assertNotIn("check-collisions", app)
+        self.assertNotIn("collision-status", html)
         self.assertIn('!jobs.some((job) => ["queued", "running"].includes(job.status))', app)
         self.assertIn("setTimeout(() => entry.remove(), 8000)", app)
         self.assertIn('id="generate" type="button" disabled', html)
-        self.assertIn('id="check-collisions" class="secondary" type="button" disabled', html)
         self.assertIn('id="cancel-all" class="secondary" type="button" disabled', html)
         self.assertIn("role=\"region\"", html)
         self.assertIn("aria-live=\"polite\"", html)
@@ -508,6 +509,149 @@ assert.strictEqual(variantFileRenders, 4);
         self.assertIn('job.destination?.mode === "folder"', app)
         self.assertIn("overflow-y: auto", css)
         self.assertGreaterEqual(backend.count('{"canceled": True}'), 2)
+
+    def test_frontend_generation_validates_flushes_and_resolves_conflicts(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is unavailable for frontend behavior test")
+        app = (ROOT / "web/app.js").read_text()
+        setup = app[app.index("function queueSettingsApply("):app.index("async function variantAction(")]
+        generation = app[app.index("async function startGeneration()"):
+                         app.index('$("generate").addEventListener("click", startGeneration)')]
+        subprocess.run([node, "-e", """
+const assert = require('assert');
+const definitions = """ + json.dumps(setup + "\n" + generation) + """;
+function createHarness(options = {}) {
+    const settingsApplyTimers = new Map();
+    const settingsApplyPending = new Map();
+    const settingsApplyRunning = new Map();
+    const settingsApplyErrors = new Map();
+    const appliedSettings = new Map([['variant', { invert: false }]]);
+    const asciiPreviewStates = new Map();
+    const images = [{ id: 'image', name: 'image.png', variants: [
+        { id: 'variant', settings: { invert: false } }
+    ] }];
+    const requests = [];
+    const prompts = [];
+    const messages = [];
+    const events = [];
+    const margin = { invalid: false, setAttribute(name, value) { this[name] = value; } };
+    const settingsError = { hidden: true, textContent: '' };
+    let visibleSettings = options.settings || { invert: true };
+    let generationSettingsValid = options.valid !== false;
+    let settingsRelease;
+    let jobPoll = null;
+    const selected = 'image';
+    const settingsGate = options.waitForSettings ?
+        new Promise(resolve => { settingsRelease = resolve; }) : null;
+    const selectedImage = () => images.find(image => image.id === selected);
+    function currentImage() { return selectedImage(); }
+    function currentVariant() { return currentImage()?.variants[0]; }
+    function canonicalSettings(value) { return { ...value }; }
+    function previewSettingsKey(value) { return JSON.stringify(value); }
+    function updateSettingsState() {}
+    function updateSettingsDisplay() {}
+    function renderImages() {}
+    function clearSettingsErrors() { settingsError.hidden = true; }
+    function settingsErrorField(error) { return error.fieldId; }
+    function presentSettingsError(error) {
+        settingsError.textContent = error.message;
+        settingsError.hidden = false;
+    }
+    function showSettingsError(error) {
+        if (error.fieldId) $(error.fieldId).setAttribute('aria-invalid', 'true');
+        presentSettingsError(error);
+    }
+    function loadSettings(value) { visibleSettings = value; }
+    function $(id) { return id === 'settings-error' ? settingsError : margin; }
+    function readSettings() {
+        if (!generationSettingsValid) {
+            throw Object.assign(new Error('Enter a valid margin.'), { fieldId: 'margin' });
+        }
+        return visibleSettings;
+    }
+    function message(value) { messages.push(value); }
+    function prompt(text, initial) {
+        prompts.push({ text, initial });
+        return options.choice;
+    }
+    async function request(path, requestOptions = {}) {
+        requests.push({ path, options: requestOptions });
+        events.push(path);
+        if (path.endsWith('/settings')) {
+            if (settingsGate) await settingsGate;
+            if (options.failSettings) throw new Error('Settings update failed.');
+            const settings = JSON.parse(requestOptions.body);
+            const updated = {
+                ...images[0],
+                variants: [{ ...images[0].variants[0], settings }],
+            };
+            return { json: async () => updated };
+        }
+        if (path === '/api/collisions') {
+            return { json: async () => ({ conflicts: options.conflicts || [] }) };
+        }
+        if (path === '/api/jobs/start') return { json: async () => ({}) };
+        throw new Error('Unexpected request: ' + path);
+    }
+    async function pollJobs() { events.push('poll'); }
+    eval(definitions);
+    return {
+        startGeneration, requests, prompts, messages, events, margin, settingsError,
+        releaseSettings: () => settingsRelease?.(),
+        setGenerationSettingsValid: value => { generationSettingsValid = value; },
+    };
+}
+
+(async () => {
+    const invalid = createHarness({ valid: false });
+    await invalid.startGeneration();
+    assert.strictEqual(invalid.settingsError.hidden, false);
+    assert.strictEqual(invalid.margin['aria-invalid'], 'true');
+    assert.deepStrictEqual(invalid.requests, []);
+
+    const pending = createHarness({ waitForSettings: true });
+    const pendingGeneration = pending.startGeneration();
+    await Promise.resolve();
+    assert.deepStrictEqual(pending.events, ['/api/images/image/variants/variant/settings']);
+    pending.releaseSettings();
+    await pendingGeneration;
+    assert.deepStrictEqual(pending.events.slice(0, 3), [
+        '/api/images/image/variants/variant/settings',
+        '/api/collisions',
+        '/api/jobs/start',
+    ]);
+
+    const failed = createHarness({ failSettings: true });
+    await failed.startGeneration();
+    assert.strictEqual(failed.settingsError.hidden, false);
+    assert.strictEqual(failed.settingsError.textContent, 'Settings update failed.');
+    assert(failed.messages.includes('Settings update failed.'));
+    assert(!failed.events.includes('/api/collisions'));
+    assert(!failed.events.includes('/api/jobs/start'));
+
+    for (const choice of ['replace', 'rename', 'skip']) {
+        const conflict = createHarness({ conflicts: [{ kind: 'batch' }], choice });
+        await conflict.startGeneration();
+        assert.strictEqual(conflict.prompts.length, 1);
+        const start = conflict.requests.find(request => request.path === '/api/jobs/start');
+        assert(start);
+        assert.strictEqual(JSON.parse(start.options.body).collision_policy, choice);
+    }
+
+    for (const choice of [null, 'unsupported']) {
+        const conflict = createHarness({ conflicts: [{ kind: 'existing' }], choice });
+        await conflict.startGeneration();
+        assert.strictEqual(conflict.prompts.length, 1);
+        assert(!conflict.requests.some(request => request.path === '/api/jobs/start'));
+    }
+
+    const noConflicts = createHarness();
+    await noConflicts.startGeneration();
+    assert.strictEqual(noConflicts.prompts.length, 0);
+    assert(noConflicts.requests.some(request => request.path === '/api/jobs/start'));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""], check=True, capture_output=True, text=True)
 
     def test_preview_cache_keys_distinguish_settings_and_reuse_identical_variants(self):
         image = self.add(png(3, 2), "preview.png")
