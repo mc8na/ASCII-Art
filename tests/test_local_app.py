@@ -614,6 +614,10 @@ function createHarness(options = {}) {
     const pendingGeneration = pending.startGeneration();
     await Promise.resolve();
     assert.deepStrictEqual(pending.events, ['/api/images/image/variants/variant/settings']);
+    assert.strictEqual(
+        JSON.parse(pending.requests[0].options.body).invert,
+        true,
+    );
     pending.releaseSettings();
     await pendingGeneration;
     assert.deepStrictEqual(pending.events.slice(0, 3), [

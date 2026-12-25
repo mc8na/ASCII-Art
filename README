@@ -140,7 +140,9 @@ jobs finish or are canceled. Completed PDFs and their jobs are kept. Batch and
 per-variant destinations are available for browser downloads or a local folder
 selected with the system folder chooser. The selected batch folder and each
 job's effective destination are shown in the app.
-Filename conflicts are detected within a batch and against existing local PDFs.
+When you start generation, filename conflicts are checked within the batch and
+against existing local PDFs. If any are found, choose to replace, rename, or
+skip the conflicting PDFs; without conflicts, generation starts directly.
 Generation runs variants concurrently through the existing CLI with argument
 arrays. The local app uses 2 worker threads/subprocesses by default. Set
 `ASCII_ART_WORKERS=N` to choose an integer from 1 through 8; values outside that
