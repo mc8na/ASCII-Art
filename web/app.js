@@ -21,6 +21,7 @@ let asciiPreviewSequence = 0;
 const settingsApplyTimers = new Map();
 const settingsApplyPending = new Map();
 const settingsApplyRunning = new Map();
+const settingsApplyErrors = new Map();
 const appliedSettings = new Map();
 let detailDefaultSequence = 0;
 let detailDefaultPending = false;
@@ -578,7 +579,6 @@ function updateImageActionButtons() {
   const variantCount = images.reduce((count, image) =>
     count + (image.variants || (image.variant ? [image.variant] : [])).length, 0);
   $("generate").disabled = variantCount === 0;
-  $("check-collisions").disabled = variantCount === 0;
 }
 
 function trashIcon() {
@@ -1152,6 +1152,7 @@ function showSettingsError(error) {
 
 function queueSettingsApply(image, variant, settings, delay = 350) {
   const variantId = variant.id;
+  settingsApplyErrors.delete(variantId);
   settingsApplyPending.set(variantId, {
     imageId: image.id, variantId, settings: canonicalSettings(settings),
   });
@@ -1165,14 +1166,26 @@ function queueSettingsApply(image, variant, settings, delay = 350) {
   updateSettingsState();
 }
 
-async function flushSettingsUpdate(variantId) {
+async function flushSettingsUpdate(variantId, throwOnFailure = false) {
   const active = settingsApplyRunning.get(variantId);
   if (active) {
-    await active;
-    return flushSettingsUpdate(variantId);
+    try {
+      await active;
+    } catch (error) {
+      if (throwOnFailure) throw error;
+    }
+    if (throwOnFailure && settingsApplyErrors.has(variantId)) {
+      throw settingsApplyErrors.get(variantId);
+    }
+    return flushSettingsUpdate(variantId, throwOnFailure);
   }
   const pending = settingsApplyPending.get(variantId);
-  if (!pending) return;
+  if (!pending) {
+    if (throwOnFailure && settingsApplyErrors.has(variantId)) {
+      throw settingsApplyErrors.get(variantId);
+    }
+    return;
+  }
   settingsApplyPending.delete(variantId);
   const work = (async () => {
     const response = await request(`/api/images/${pending.imageId}/variants/${variantId}/settings`, {
@@ -1185,6 +1198,7 @@ async function flushSettingsUpdate(variantId) {
     images[imageIndex] = updated;
     const appliedVariant = updated.variants?.find((item) => item.id === variantId);
     if (!appliedVariant) return;
+    settingsApplyErrors.delete(variantId);
     appliedSettings.set(variantId, canonicalSettings(appliedVariant.settings));
     clearSettingsErrors();
     if (selected === pending.imageId && currentVariant()?.id === variantId) {
@@ -1197,6 +1211,7 @@ async function flushSettingsUpdate(variantId) {
   try {
     await work;
   } catch (error) {
+    settingsApplyErrors.set(variantId, error);
     if (!settingsApplyPending.has(variantId)) {
       if (selected === pending.imageId && currentVariant()?.id === variantId) {
         const lastValid = appliedSettings.get(variantId);
@@ -1206,22 +1221,31 @@ async function flushSettingsUpdate(variantId) {
         message(`${currentImage()?.name || "Settings"}: ${error.message}`);
       }
     }
+    if (throwOnFailure) throw error;
   } finally {
     settingsApplyRunning.delete(variantId);
     updateSettingsState();
   }
-  if (settingsApplyPending.has(variantId)) return flushSettingsUpdate(variantId);
+  if (settingsApplyPending.has(variantId)) {
+    return flushSettingsUpdate(variantId, throwOnFailure);
+  }
 }
 
 async function flushPendingSettings(onlyVariantId = null) {
   const variantIds = onlyVariantId ? [onlyVariantId] :
-    [...new Set([...settingsApplyPending.keys(), ...settingsApplyRunning.keys()])];
-  await Promise.all(variantIds.map(async (variantId) => {
+    [...new Set([
+      ...settingsApplyPending.keys(),
+      ...settingsApplyRunning.keys(),
+      ...settingsApplyErrors.keys(),
+    ])];
+  const results = await Promise.allSettled(variantIds.map(async (variantId) => {
     const timer = settingsApplyTimers.get(variantId);
     if (timer) clearTimeout(timer);
     settingsApplyTimers.delete(variantId);
-    await flushSettingsUpdate(variantId);
+    await flushSettingsUpdate(variantId, true);
   }));
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 function applyCurrentForm(delay = 350) {
@@ -1421,44 +1445,6 @@ function syncBatchDestinationControls(destination) {
     `Destination folder: ${destination.folder}` : "Browser delivery";
 }
 
-async function checkCollisions() {
-  try {
-    const report = await (await request("/api/collisions")).json();
-    if (!report.conflicts.length) {
-      $("collision-status").textContent = "No duplicate or existing filenames detected.";
-      return;
-    }
-    const choice = prompt(
-      `${report.conflicts.length} filename conflict(s) found. Enter replace, rename, or skip.`,
-      "rename",
-    );
-    if (!choice || !["replace", "rename", "skip"].includes(choice.trim().toLowerCase())) {
-      $("collision-status").textContent = "Conflicts remain unresolved.";
-      return;
-    }
-    const action = choice.trim().toLowerCase();
-    if (action === "rename") {
-      for (const conflict of report.conflicts) {
-        await request(`/api/images/${conflict.image_id}/variants/${conflict.variant_id}`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "rename", filename: conflict.suggested_filename }),
-        }).then(async (response) => {
-          const updated = await response.json();
-          images[images.findIndex((item) => item.id === conflict.image_id)] = updated;
-        });
-      }
-      render();
-    }
-    $("collision-status").textContent = action === "rename" ?
-      "Conflicting filenames were given distinct names." :
-      action === "replace" ? "Replace was selected; existing files will only be replaced after confirmation in the final generation step." :
-        "Conflicting jobs will be skipped.";
-  } catch (error) {
-    $("collision-status").textContent = "";
-    message(error.message);
-  }
-}
-
 async function uploadFont(event) {
   const file = event.target.files[0];
   if (!file) return;
@@ -1601,7 +1587,6 @@ $("choose-folder").addEventListener("click", async () => {
     persistentError("folder-selection", error.message);
   }
 });
-$("check-collisions").addEventListener("click", checkCollisions);
 let jobPoll = null;
 let pdfPreviewUrl = null;
 let pdfPreviewSequence = 0;
@@ -1743,6 +1728,8 @@ async function pollJobs() {
 
 async function startGeneration() {
   try {
+    if (!applyCurrentForm(0)) return;
+    await flushPendingSettings();
     const report = await (await request("/api/collisions")).json();
     let policy = "ask";
     if (report.conflicts.length) {
